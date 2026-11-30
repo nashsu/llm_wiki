@@ -982,6 +982,22 @@ describe("testMineruConnection", () => {
     await expect(testMineruConnection("token")).resolves.toBeUndefined()
   })
 
+  it("clears Origin so MinerU's gateway does not reject the request as CORS", async () => {
+    mockHttpFetch.mockResolvedValueOnce(jsonResponse({
+      code: "0",
+      msg: "ok",
+      data: { task_id: "task-1" },
+    }))
+
+    await expect(testMineruConnection("token")).resolves.toBeUndefined()
+    expect(mockHttpFetch).toHaveBeenCalledWith(
+      "https://mineru.net/api/v4/extract/task",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Origin: "" }),
+      }),
+    )
+  })
+
   it("includes HTTP status and response body when connection test transport fails", async () => {
     mockHttpFetch.mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
 
