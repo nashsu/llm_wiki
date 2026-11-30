@@ -102,6 +102,14 @@ function localMineruV1Base(endpoint: string | undefined): string {
 async function mineruHeaders(token: string): Promise<HeadersInit> {
   return {
     "Content-Type": "application/json",
+    // tauri-plugin-http appends Origin from the WebView when the request does
+    // not set one (tauri://localhost on macOS, http://tauri.localhost on
+    // Windows). MinerU's gateway allows only browser origins on that header
+    // and answers 403 "Invalid CORS request" to anything else, before the
+    // token is even read. An explicit empty value makes the plugin drop the
+    // header, which needs its `unsafe-headers` feature (already enabled in
+    // src-tauri/Cargo.toml).
+    Origin: "",
     Authorization: `Bearer ${token}`,
   }
 }
