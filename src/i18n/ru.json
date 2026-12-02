@@ -634,7 +634,7 @@
         "enableLabel": "Включить векторный поиск",
         "enableHint": "Если выключено, поиск использует только совпадение по токенам.",
         "endpoint": "Эндпоинт",
-        "endpointHint": "Пример для OpenAI: http://127.0.0.1:1234/v1/embeddings. Пример для Gemini: https://generativelanguage.googleapis.com/v1beta с моделью gemini-embedding-001. Пример для Volcengine: https://ark.cn-beijing.volces.com/api/v3 с моделью doubao-embedding-vision.",
+        "endpointHint": "Пример для OpenAI: http://127.0.0.1:1234/v1/embeddings. Пример для Gemini: https://generativelanguage.googleapis.com/v1beta с моделью gemini-embedding-001. Пример для Volcengine: https://ark.cn-beijing.volces.com/api/v3 с моделью doubao-embedding-vision. Пример для AssetFeed: https://api.assetfeed.com/api/v1/models/embeddings с моделью assetfeed/assetfeed-embed-v1.",
         "apiKey": "API-ключ (необязательно)",
         "apiKeyPlaceholder": "Оставьте пустым для локальных моделей",
         "model": "Модель",

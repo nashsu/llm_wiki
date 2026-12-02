@@ -634,7 +634,7 @@
         "enableLabel": "Enable vector search",
         "enableHint": "When off, search uses token matching only.",
         "endpoint": "Endpoint",
-        "endpointHint": "OpenAI-compatible example: http://127.0.0.1:1234/v1/embeddings. Gemini example: https://generativelanguage.googleapis.com/v1beta with model gemini-embedding-001. Volcengine example: https://ark.cn-beijing.volces.com/api/v3 with model doubao-embedding-vision.",
+        "endpointHint": "OpenAI-compatible example: http://127.0.0.1:1234/v1/embeddings. Gemini example: https://generativelanguage.googleapis.com/v1beta with model gemini-embedding-001. Volcengine example: https://ark.cn-beijing.volces.com/api/v3 with model doubao-embedding-vision. AssetFeed example: https://api.assetfeed.com/api/v1/models/embeddings with model assetfeed/assetfeed-embed-v1.",
         "apiKey": "API Key (optional)",
         "apiKeyPlaceholder": "Leave empty for local models",
         "model": "Model",
