@@ -52,6 +52,7 @@ const EMBEDDING_MODEL_SUGGESTIONS = [
   "text-embedding-004",
   "doubao-embedding-vision",
   "doubao-embedding-text-240715",
+  "assetfeed/assetfeed-embed-v1",
   "text-embedding-qwen3-embedding-0.6b",
   "nomic-embed-text",
   "mxbai-embed-large",
