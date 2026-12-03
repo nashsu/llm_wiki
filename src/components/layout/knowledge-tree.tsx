@@ -2,11 +2,10 @@ import { useState, useEffect, useCallback, useMemo } from "react"
 import {
   FileText, Users, Lightbulb, BookOpen, HelpCircle, GitMerge, BarChart3, TrendingUp, Target, ChevronRight, ChevronDown, Layout, Globe, Trash2,
 } from "lucide-react"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
 import { readFile, listDirectory } from "@/commands/fs"
-import type { FileNode } from "@/types/wiki"
+import type { FileNode, WikiProject } from "@/types/wiki"
 import { normalizePath } from "@/lib/path-utils"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { cascadeDeleteWikiPagesWithRefs } from "@/lib/wiki-page-delete"
@@ -17,15 +16,21 @@ import { useAppDialog } from "@/stores/app-dialog-store"
 import { parseSources } from "@/lib/sources-merge"
 import { filterPagesBySource, listPageSourceIdentities } from "@/lib/knowledge-source-filter"
 import { flattenFilesNaturally } from "@/lib/file-tree-order"
+import { cn } from "@/lib/utils"
+import { KnowledgeTreeList } from "./knowledge-tree-list"
 
 interface WikiPageInfo {
   path: string
   title: string
   type: string
-  tags: string[]
   origin?: string
   sources: string[]
 }
+
+type KnowledgeRow =
+  | { kind: "group"; key: string; type: string | null; count: number; expanded: boolean }
+  | { kind: "page"; key: string; page: WikiPageInfo }
+  | { kind: "source"; key: string; file: FileNode }
 
 const TYPE_CONFIG: Record<string, { icon: typeof FileText; label: string; color: string; order: number }> = {
   overview:    { icon: Layout,      label: "Overview",     color: "text-yellow-500", order: 0 },
@@ -54,7 +59,9 @@ export function KnowledgeTree() {
   const dataVersion = useWikiStore((s) => s.dataVersion)
   const [pages, setPages] = useState<WikiPageInfo[]>([])
   const [selectedSource, setSelectedSource] = useState<string | null>(null)
-  const [expandedTypes, setExpandedTypes] = useState<Set<string>>(new Set(["overview", "entity", "concept", "source"]))
+  const [expandedTypes, setExpandedTypes] = useState(() => new Set(["overview", "entity", "concept", "source"]))
+  const [rawSourcesExpanded, setRawSourcesExpanded] = useState(false)
+  const rawSources = useRawSources(project)
   // Two-stage delete: first click arms the row, second click executes.
   // Only one row armed at a time (clicking another row replaces).
   const [armedPath, setArmedPath] = useState<string | null>(null)
@@ -80,7 +87,6 @@ export function KnowledgeTree() {
             path: file.path,
             title: file.name.replace(".md", "").replace(/-/g, " "),
             type: "other",
-            tags: [],
             sources: [],
           })
         }
@@ -105,9 +111,46 @@ export function KnowledgeTree() {
 
   const sourceOptions = useMemo(() => listPageSourceIdentities(pages), [pages])
   const visiblePages = useMemo(
-    () => filterPagesBySource(pages, selectedSource),
+    () => selectedSource ? filterPagesBySource(pages, selectedSource) : pages,
     [pages, selectedSource],
   )
+
+  const sortedGroups = useMemo(() => {
+    const grouped = new Map<string, WikiPageInfo[]>()
+    for (const page of visiblePages) {
+      const items = grouped.get(page.type)
+      if (items) items.push(page)
+      else grouped.set(page.type, [page])
+    }
+    return [...grouped.entries()].sort(([typeA], [typeB]) => {
+      const order = typeConfig(typeA).order - typeConfig(typeB).order
+      return order || wikiTypeLabel(typeA).localeCompare(wikiTypeLabel(typeB))
+    })
+  }, [visiblePages])
+
+  const rows = useMemo(() => {
+    const result: KnowledgeRow[] = []
+    for (const [type, items] of sortedGroups) {
+      const expanded = expandedTypes.has(type)
+      result.push({ kind: "group", key: `type:${type}`, type, count: items.length, expanded })
+      if (expanded) {
+        for (const page of items) result.push({ kind: "page", key: `page:${page.path}`, page })
+      }
+    }
+    if (rawSources.length > 0) {
+      result.push({
+        kind: "group",
+        key: "raw-sources",
+        type: null,
+        count: rawSources.length,
+        expanded: rawSourcesExpanded,
+      })
+    }
+    if (rawSourcesExpanded) {
+      for (const file of rawSources) result.push({ kind: "source", key: `source:${file.path}`, file })
+    }
+    return result
+  }, [sortedGroups, expandedTypes, rawSources, rawSourcesExpanded])
 
   useEffect(() => {
     if (selectedSource && !sourceOptions.includes(selectedSource)) setSelectedSource(null)
@@ -155,23 +198,11 @@ export function KnowledgeTree() {
     )
   }
 
-  // Group pages by type
-  const grouped = new Map<string, WikiPageInfo[]>()
-  for (const page of visiblePages) {
-    const list = grouped.get(page.type) ?? []
-    list.push(page)
-    grouped.set(page.type, list)
-  }
-
-  // Sort groups by configured order
-  const sortedGroups = [...grouped.entries()].sort((a, b) => {
-    const orderA = typeConfig(a[0]).order
-    const orderB = typeConfig(b[0]).order
-    if (orderA === orderB) return wikiTypeLabel(a[0]).localeCompare(wikiTypeLabel(b[0]))
-    return orderA - orderB
-  })
-
-  function toggleType(type: string) {
+  function toggleGroup(type: string | null) {
+    if (type === null) {
+      setRawSourcesExpanded((expanded) => !expanded)
+      return
+    }
     setExpandedTypes((prev) => {
       const next = new Set(prev)
       if (next.has(type)) next.delete(type)
@@ -180,122 +211,130 @@ export function KnowledgeTree() {
     })
   }
 
-  return (
-    <ScrollArea className="h-full">
-      <div className="p-2">
-        <div className="mb-2 px-2 text-xs font-semibold uppercase text-muted-foreground">
-          {project.name}
+  function renderRow(row: KnowledgeRow) {
+    if (row.kind === "group") {
+      const config = row.type === null ? null : typeConfig(row.type)
+      const Icon = config?.icon ?? BookOpen
+      const Chevron = row.expanded ? ChevronDown : ChevronRight
+      const label = config
+        ? t(`sidebar.typeLabels.${row.type}`, { defaultValue: config.label })
+        : t("sidebar.rawSources")
+      return (
+        <button
+          onClick={() => toggleGroup(row.type)}
+          aria-expanded={row.expanded}
+          title={label}
+          className={cn(
+            "flex h-full w-full items-center gap-1.5 rounded-md px-2 text-sm hover:bg-accent/50",
+            row.type === null && "border-t",
+          )}
+        >
+          <Chevron className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <Icon className={cn("h-3.5 w-3.5 shrink-0", config?.color ?? "text-amber-600")} />
+          <span className={cn("flex-1 truncate text-left font-medium", row.type === null && "text-muted-foreground")}>
+            {label}
+          </span>
+          <span className="text-xs text-muted-foreground">{row.count}</span>
+        </button>
+      )
+    }
+
+    if (row.kind === "source") {
+      return (
+        <div className="ml-3 h-full">
+          <button
+            onClick={() => openPathInPreview(row.file.path)}
+            className={cn(
+              "flex h-full w-full items-center gap-1.5 rounded-md px-2 text-left text-sm",
+              selectedFile === row.file.path
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground",
+            )}
+          >
+            <span className="truncate">{row.file.name}</span>
+          </button>
         </div>
+      )
+    }
 
-        {sourceOptions.length > 1 && (
-          <div className="mb-2 px-2">
-            <label className="sr-only" htmlFor="knowledge-source-filter">
-              {t("sidebar.filterBySource")}
-            </label>
-            <select
-              id="knowledge-source-filter"
-              value={selectedSource ?? ""}
-              onChange={(event) => setSelectedSource(event.target.value || null)}
-              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
-            >
-              <option value="">{t("sidebar.allSources")}</option>
-              {sourceOptions.map((source) => (
-                <option key={source} value={source}>{source}</option>
-              ))}
-            </select>
-          </div>
+    const { page } = row
+    const isSelected = selectedFile === page.path
+    const isArmed = armedPath === page.path
+    const isDeleting = deletingPath === page.path
+    return (
+      <div
+        className={cn(
+          "group ml-3 flex h-full items-center gap-1 rounded-md",
+          isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
         )}
-
-        {sortedGroups.length === 0 && (
-          <div className="px-2 py-4 text-center text-xs text-muted-foreground">
-            {t("sidebar.noWikiPages")}
-          </div>
-        )}
-
-        {sortedGroups.map(([type, items]) => {
-          const config = typeConfig(type)
-          const Icon = config.icon
-          const isExpanded = expandedTypes.has(type)
-
-          return (
-            <div key={type} className="mb-1">
-              <button
-                onClick={() => toggleType(type)}
-                className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm hover:bg-accent/50"
-              >
-                {isExpanded ? (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                )}
-                <Icon className={`h-3.5 w-3.5 shrink-0 ${config.color}`} />
-                <span className="flex-1 text-left font-medium">
-                  {t(`sidebar.typeLabels.${type}`, { defaultValue: config.label })}
-                </span>
-                <span className="text-xs text-muted-foreground">{items.length}</span>
-              </button>
-
-              {isExpanded && (
-                <div className="ml-3">
-                  {items.map((page) => {
-                    const isSelected = selectedFile === page.path
-                    const isArmed = armedPath === page.path
-                    const isDeleting = deletingPath === page.path
-                    return (
-                      <div
-                        key={page.path}
-                        className={`group flex items-center gap-1 rounded-md ${
-                          isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"
-                        }`}
-                      >
-                        <button
-                          onClick={() => openPathInPreview(page.path)}
-                          className={`flex flex-1 items-center gap-1.5 px-2 py-1 text-left text-sm min-w-0 ${
-                            isSelected
-                              ? "text-accent-foreground"
-                              : "text-muted-foreground group-hover:text-accent-foreground"
-                          }`}
-                          title={page.path}
-                        >
-                          {page.origin === "web-clip" && <Globe className="h-3 w-3 shrink-0 text-blue-400" />}
-                          <span className="truncate">{page.title}</span>
-                        </button>
-                        <DeleteButton
-                          armed={isArmed}
-                          deleting={isDeleting}
-                          // Visible on hover, when this row is armed,
-                          // or while deleting. Other rows fade out so
-                          // accidental clicks on a sibling don't pile up.
-                          className={`mr-1 transition-opacity ${
-                            isArmed || isDeleting
-                              ? "opacity-100"
-                              : "opacity-0 group-hover:opacity-100"
-                          }`}
-                          onClick={() => void handleDeleteClick(page.path)}
-                          name={page.title}
-                        />
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          )
-        })}
-
-        {/* Raw sources quick access */}
-        <RawSourcesSection />
+      >
+        <button
+          onClick={() => openPathInPreview(page.path)}
+          className={cn(
+            "flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-sm",
+            isSelected ? "text-accent-foreground" : "text-muted-foreground group-hover:text-accent-foreground",
+          )}
+          title={page.path}
+        >
+          {page.origin === "web-clip" && <Globe className="h-3 w-3 shrink-0 text-blue-400" />}
+          <span className="truncate">{page.title}</span>
+        </button>
+        <DeleteButton
+          armed={isArmed}
+          deleting={isDeleting}
+          className={cn(
+            "mr-1 transition-opacity",
+            isArmed || isDeleting ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+          )}
+          onClick={() => void handleDeleteClick(page.path)}
+          name={page.title}
+        />
       </div>
-    </ScrollArea>
+    )
+  }
+
+  return (
+    <KnowledgeTreeList
+      key={project.id}
+      rows={rows}
+      renderRow={renderRow}
+      header={
+        <>
+          <div className="px-2 pb-2 text-xs font-semibold uppercase text-muted-foreground">
+            {project.name}
+          </div>
+
+          {sourceOptions.length > 1 && (
+            <div className="px-2 pb-2">
+              <label className="sr-only" htmlFor="knowledge-source-filter">
+                {t("sidebar.filterBySource")}
+              </label>
+              <select
+                id="knowledge-source-filter"
+                value={selectedSource ?? ""}
+                onChange={(event) => setSelectedSource(event.target.value || null)}
+                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="">{t("sidebar.allSources")}</option>
+                {sourceOptions.map((source) => (
+                  <option key={source} value={source}>{source}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {sortedGroups.length === 0 && (
+            <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+              {t("sidebar.noWikiPages")}
+            </div>
+          )}
+        </>
+      }
+    />
   )
 }
 
-function RawSourcesSection() {
-  const { t } = useTranslation()
-  const project = useWikiStore((s) => s.project)
-  const openPathInPreview = useWikiStore((s) => s.openPathInPreview)
-  const selectedFile = useWikiStore((s) => s.selectedFile)
-  const [expanded, setExpanded] = useState(false)
+function useRawSources(project: WikiProject | null) {
   const [sources, setSources] = useState<FileNode[]>([])
 
   useEffect(() => {
@@ -315,51 +354,12 @@ function RawSourcesSection() {
     }
   }, [project])
 
-  if (sources.length === 0) return null
-
-  return (
-    <div className="mt-2 border-t pt-2">
-      <button
-        onClick={() => setExpanded(!expanded)}
-        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm hover:bg-accent/50"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        )}
-        <BookOpen className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-        <span className="flex-1 text-left font-medium text-muted-foreground">{t("sidebar.rawSources")}</span>
-        <span className="text-xs text-muted-foreground">{sources.length}</span>
-      </button>
-      {expanded && (
-        <div className="ml-3">
-          {sources.map((file) => {
-            const isSelected = selectedFile === file.path
-            return (
-              <button
-                key={file.path}
-                onClick={() => openPathInPreview(file.path)}
-                className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-sm ${
-                  isSelected
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground"
-                }`}
-              >
-                <span className="truncate">{file.name}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
+  return sources
 }
 
 function parsePageInfo(path: string, fileName: string, content: string): WikiPageInfo {
   let type = "other"
   let title = fileName.replace(".md", "").replace(/-/g, " ")
-  const tags: string[] = []
   let origin: string | undefined
 
   // Parse YAML frontmatter
@@ -371,11 +371,6 @@ function parsePageInfo(path: string, fileName: string, content: string): WikiPag
 
     const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m)
     if (titleMatch) title = titleMatch[1].trim()
-
-    const tagsMatch = fm.match(/^tags:\s*\[(.+?)\]/m)
-    if (tagsMatch) {
-      tags.push(...tagsMatch[1].split(",").map((t) => t.trim().replace(/["']/g, "")))
-    }
 
     const originMatch = fm.match(/^origin:\s*(.+)$/m)
     if (originMatch) origin = originMatch[1].trim()
@@ -392,7 +387,7 @@ function parsePageInfo(path: string, fileName: string, content: string): WikiPag
     type = inferWikiTypeFromPath(path, fileName) ?? "other"
   }
 
-  return { path, title, type, tags, origin, sources: parseSources(content) }
+  return { path, title, type, origin, sources: parseSources(content) }
 }
 
 /**
