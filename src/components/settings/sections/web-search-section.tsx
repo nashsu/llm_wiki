@@ -69,6 +69,13 @@ const SEARCH_PROVIDERS = [
     keyPlaceholder: "Enter your Bocha API key (open.bocha.cn)",
     configKind: "key",
   },
+  {
+    id: "specstream",
+    label: "SpecStream",
+    hint: "Fast tier web search API (api.specstream.ai)",
+    keyPlaceholder: "Enter your SpecStream API key (specstream.ai)",
+    configKind: "key",
+  },
 ] as const
 
 export function WebSearchSection() {

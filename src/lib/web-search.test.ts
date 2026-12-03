@@ -66,6 +66,8 @@ describe("webSearch", () => {
       .rejects.toThrow("Add an API key for the selected search provider")
     await expect(webSearch("x", { provider: "bocha", apiKey: "" }, 5))
       .rejects.toThrow("Add an API key for the selected search provider")
+    await expect(webSearch("x", { provider: "specstream", apiKey: "" }, 5))
+      .rejects.toThrow("Add an API key for the selected search provider")
     await expect(webSearch("x", { provider: "searxng", apiKey: "" }, 5))
       .rejects.toThrow("Add a SearXNG instance URL")
     await expect(webSearch("x", { provider: "ollama", apiKey: "" }, 5))
@@ -90,6 +92,27 @@ describe("webSearch", () => {
       config: expect.objectContaining({
         provider: "bocha",
         apiKey: "bocha-key",
+      }),
+    })
+  })
+
+  it("resolves and forwards a stored SpecStream provider key", async () => {
+    invokeMock.mockResolvedValueOnce([])
+
+    await webSearch("rust async runtimes", {
+      provider: "specstream",
+      apiKey: "",
+      providerConfigs: {
+        specstream: { apiKey: "ss-key" },
+      },
+    }, 8)
+
+    expect(invokeMock).toHaveBeenCalledWith("web_search", {
+      query: "rust async runtimes",
+      maxResults: 8,
+      config: expect.objectContaining({
+        provider: "specstream",
+        apiKey: "ss-key",
       }),
     })
   })
