@@ -1309,6 +1309,7 @@ pub async fn run_web_search(
         "ollama" => ollama_search(&client, query, &config, max_results).await?,
         "brave" => brave_search(&client, query, &config, max_results).await?,
         "bocha" => bocha_search(&client, query, &config, max_results).await?,
+        "specstream" => specstream_search(&client, query, &config, max_results).await?,
         "serpapi" => serpapi_search(&client, query, &config, max_results).await?,
         other => {
             return Err(format!(
@@ -1976,6 +1977,103 @@ fn parse_bocha_results(value: Value) -> Vec<WebSearchItem> {
                 .or_else(|| item.get("snippet").and_then(Value::as_str))
                 .unwrap_or("")
                 .to_string(),
+        })
+        .collect()
+}
+
+async fn specstream_search(
+    client: &reqwest::Client,
+    query: &str,
+    config: &WebSearchConfig,
+    max_results: usize,
+) -> Result<Vec<WebSearchItem>, String> {
+    let key = required_api_key(config, "SpecStream")?;
+    let url = format!(
+        "https://api.specstream.ai/v1/web-search?q={}&num={}&speed=fast",
+        url_encode(query),
+        max_results.clamp(1, 20)
+    );
+    let response = client
+        .get(url)
+        .header("Accept", "application/json")
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|err| format!("Network error reaching SpecStream: {err}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|err| format!("Failed to read SpecStream response: {err}"))?;
+    if !status.is_success() {
+        return Err(specstream_error_message(status.as_u16(), &text));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|_| {
+        format!(
+            "SpecStream returned invalid JSON: {}",
+            trim_text(&text, 300)
+        )
+    })?;
+    Ok(parse_specstream_results(value))
+}
+
+fn specstream_error_message(status: u16, body: &str) -> String {
+    // Errors arrive as {"error": {"code", "message", "details"}}; 401 is a bad
+    // key, 402 means the account is out of credit and 429 asks for a retry.
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| trim_text(body, 300));
+    format!("SpecStream search failed ({status}): {message}")
+}
+
+fn parse_specstream_results(value: Value) -> Vec<WebSearchItem> {
+    // Results are nested under data.sources, not a top-level sources array.
+    value
+        .get("data")
+        .and_then(|data| data.get("sources"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())?;
+            let snippet = item
+                .get("snippet")
+                .and_then(Value::as_str)
+                .filter(|snippet| !snippet.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    item.get("highlights")
+                        .and_then(Value::as_array)
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default()
+                });
+            Some(WebSearchItem {
+                title: item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string(),
+                url: url.to_string(),
+                snippet,
+            })
         })
         .collect()
 }
@@ -3756,6 +3854,65 @@ mod tests {
         assert_eq!(web_search_result_limit("bocha", 100), 50);
         assert_eq!(web_search_result_limit("tavily", 100), 20);
         assert_eq!(web_search_result_limit("bocha", 0), 1);
+    }
+
+    #[test]
+    fn specstream_results_read_data_sources_and_skip_missing_urls() {
+        let items = parse_specstream_results(json!({
+            "data": {
+                "sources": [
+                    {
+                        "url": "https://example.com/a",
+                        "title": "Snippet result",
+                        "snippet": "short snippet",
+                        "published": "2026-05-01",
+                        "highlights": ["ignored"]
+                    },
+                    {
+                        "url": "https://example.com/b",
+                        "title": "Highlights result",
+                        "snippet": null,
+                        "published": null,
+                        "highlights": ["first part", "second part"]
+                    },
+                    { "title": "No url", "snippet": "dropped" },
+                    { "url": "  ", "title": "Blank url" }
+                ]
+            }
+        }));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Snippet result");
+        assert_eq!(items[0].url, "https://example.com/a");
+        assert_eq!(items[0].snippet, "short snippet");
+        assert_eq!(items[1].snippet, "first part second part");
+    }
+
+    #[test]
+    fn specstream_ignores_top_level_sources() {
+        let items = parse_specstream_results(json!({
+            "sources": [{ "url": "https://example.com/top", "title": "Top level" }]
+        }));
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn specstream_error_surfaces_api_message() {
+        let body =
+            r#"{"error":{"code":"insufficient_credit","message":"Out of credit","details":{}}}"#;
+        assert_eq!(
+            specstream_error_message(402, body),
+            "SpecStream search failed (402): Out of credit"
+        );
+        assert_eq!(
+            specstream_error_message(502, "Bad Gateway"),
+            "SpecStream search failed (502): Bad Gateway"
+        );
+    }
+
+    #[test]
+    fn specstream_keeps_the_twenty_result_ceiling() {
+        assert_eq!(web_search_result_limit("specstream", 100), 20);
+        assert_eq!(web_search_result_limit("specstream", 0), 1);
     }
 
     #[test]
