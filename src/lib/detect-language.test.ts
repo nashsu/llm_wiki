@@ -81,6 +81,10 @@ describe("detectLanguage", () => {
       expect(detectLanguage("Příliš žluťoučký kůň úpěl ďábelské ódy")).toBe("Czech")
     })
 
+    it("detects Hungarian via its own diacritics (ű, ő)", () => {
+      expect(detectLanguage("Gyűrűk Ura")).toBe("Hungarian")
+    })
+
     it("detects French via word patterns (no shared diacritics)", () => {
       expect(detectLanguage("le chat noir et les chiens blancs, un homme et une femme")).toBe("French")
     })

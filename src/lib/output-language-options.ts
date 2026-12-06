@@ -35,6 +35,7 @@ export const OUTPUT_LANGUAGE_OPTIONS = [
   { value: "Dutch", label: "Nederlands (Dutch)" },
   { value: "Polish", label: "Polski (Polish)" },
   { value: "Czech", label: "Čeština (Czech)" },
+  { value: "Hungarian", label: "Magyar (Hungarian)" },
   { value: "Swedish", label: "Svenska (Swedish)" },
   { value: "Indonesian", label: "Bahasa Indonesia (Indonesian)" },
   { value: "Thai", label: "ไทย (Thai)" },

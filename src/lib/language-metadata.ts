@@ -62,6 +62,12 @@ const LANGUAGE_METADATA: Record<string, LanguageMetadata> = {
     direction: "ltr",
     scriptFamily: "latin",
   },
+  Hungarian: {
+    promptName: "Hungarian / magyar",
+    htmlLang: "hu",
+    direction: "ltr",
+    scriptFamily: "latin",
+  },
 }
 
 const DEFAULT_METADATA: LanguageMetadata = {
