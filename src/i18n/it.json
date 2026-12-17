@@ -39,7 +39,11 @@
   "welcome": {
     "newProject": "Nuovo progetto",
     "openProject": "Apri progetto",
-    "recentProjects": "Progetti recenti"
+    "recentProjects": "Progetti recenti",
+    "folderMissing": "Cartella non trovata",
+    "forgetProject": "Rimuovi dall'elenco e cancella le impostazioni di questo progetto",
+    "forgetProjectConfirm": "Rimuovere \"{{name}}\" dall'elenco e cancellarne le impostazioni salvate? Nessun file sul disco viene eliminato.",
+    "removeProjectFailed": "Impossibile rimuovere il progetto: {{error}}"
   },
   "sidebar": {
     "knowledge": "Conoscenza",

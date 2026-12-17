@@ -39,7 +39,11 @@
   "welcome": {
     "newProject": "New Project",
     "openProject": "Open Project",
-    "recentProjects": "Recent Projects"
+    "recentProjects": "Recent Projects",
+    "folderMissing": "Folder not found",
+    "forgetProject": "Remove from list and clear this project's settings",
+    "forgetProjectConfirm": "Remove \"{{name}}\" from the list and clear its saved settings? Nothing on disk is deleted.",
+    "removeProjectFailed": "Could not remove the project: {{error}}"
   },
   "sidebar": {
     "knowledge": "Knowledge",
