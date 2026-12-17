@@ -73,14 +73,23 @@ async function getStore() {
   return load(STORE_NAME, { autoSave: true, defaults: {} })
 }
 
+/**
+ * Best-effort read: a store failure returns an empty registry. Fine for
+ * lookups; before removing entries use readRegistry, so a failed read is
+ * not written back as an empty registry.
+ */
 export async function loadRegistry(): Promise<ProjectRegistry> {
   try {
-    const store = await getStore()
-    const registry = await store.get<ProjectRegistry>(REGISTRY_KEY)
-    return registry ?? {}
+    return await readRegistry()
   } catch {
     return {}
   }
+}
+
+/** Like loadRegistry, but a read failure throws instead of looking empty. */
+export async function readRegistry(): Promise<ProjectRegistry> {
+  const store = await getStore()
+  return (await store.get<ProjectRegistry>(REGISTRY_KEY)) ?? {}
 }
 
 async function saveRegistry(registry: ProjectRegistry): Promise<void> {
@@ -104,6 +113,13 @@ export async function upsertProjectInfo(
     name,
     lastOpened: Date.now(),
   }
+  await saveRegistry(registry)
+}
+
+export async function removeProjectInfo(id: string): Promise<void> {
+  // A failed read must not be written back as an empty registry.
+  const registry = await readRegistry()
+  delete registry[id]
   await saveRegistry(registry)
 }
 

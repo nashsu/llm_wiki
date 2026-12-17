@@ -3,6 +3,8 @@ import type { WikiProject } from "@/types/wiki"
 import type { ApiConfig, CustomLlmPreset, GeneralConfig, LlmConfig, SearchApiConfig, EmbeddingConfig, MineruConfig, MultimodalConfig, OutputLanguage, ProjectLlmOverride, ProviderConfigs, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, TaskModelRoutingConfig } from "@/stores/wiki-store"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { normalizePath } from "@/lib/path-utils"
+import { readRegistry, removeProjectInfo } from "@/lib/project-identity"
+import { fileExists } from "@/commands/fs"
 import { DEFAULT_ZOOM_LEVEL, clampZoomLevel } from "@/stores/zoom-store"
 
 const STORE_NAME = "app-state.json"
@@ -378,6 +380,75 @@ export async function removeFromRecentProjects(
   if (last && last.path === path) {
     await store.delete(LAST_PROJECT_KEY)
   }
+}
+
+/**
+ * Paths of the given projects whose folder was not found. A check that
+ * errors counts as present. The backend's exists() also answers false
+ * for an unmounted drive or a permission error, so "missing" can be
+ * temporary: callers mark it and leave cleanup to the user.
+ */
+export async function findMissingProjectPaths(projects: WikiProject[]): Promise<Set<string>> {
+  const missing = await Promise.all(
+    projects.map((p) => fileExists(p.path).then((exists) => !exists, () => false)),
+  )
+  return new Set(projects.filter((_, i) => missing[i]).map((p) => p.path))
+}
+
+async function deleteProjectEntry(key: string, projectId: string): Promise<void> {
+  const store = await getStore()
+  const entries = await store.get<Record<string, unknown>>(key)
+  if (!entries || !(projectId in entries)) return
+  const { [projectId]: _removed, ...rest } = entries
+  await store.set(key, rest)
+}
+
+/**
+ * Remove a project whose folder is gone from the app's records: recent
+ * list, registry and per-project settings. Leaves the disk alone.
+ * If the folder exists again, only the recent entry goes. If a project
+ * with the same id lives on elsewhere (see below), the id-keyed settings
+ * and registry record stay. The recent entry is removed last, so if
+ * anything fails (e.g. the registry cannot be read) the entry is still
+ * there and the call can be retried.
+ */
+export async function forgetProject(project: WikiProject): Promise<void> {
+  // Re-check: a drive that mounted after the welcome screen loaded
+  // brings the folder back.
+  if (!(await findMissingProjectPaths([project])).has(project.path)) {
+    await removeFromRecentProjects(project.path)
+    return
+  }
+  // Decide before changing anything. The id lives inside the project
+  // folder, so a moved project keeps it (and reopening it points the
+  // registry at the new path), and so does a copied folder. Legacy
+  // recent entries can predate project ids.
+  let clearIdSettings = false
+  if (project.id) {
+    const registered = (await readRegistry())[project.id]
+    const movedAway = registered !== undefined && registered.path !== normalizePath(project.path)
+    const copies = (await getRecentProjects()).filter(
+      (p) => p.id === project.id && p.path !== project.path,
+    )
+    const liveCopy = (await findMissingProjectPaths(copies)).size < copies.length
+    clearIdSettings = !movedAway && !liveCopy
+  }
+  const store = await getStore()
+  await store.delete(scheduledImportKey(project.path))
+  if (clearIdSettings) {
+    await deleteProjectEntry(PROJECT_OUTPUT_LANGUAGE_KEY, project.id)
+    await deleteProjectEntry(PROJECT_FILE_SYNC_KEY, project.id)
+    await deleteProjectEntry(SOURCE_WATCH_CONFIG_KEY, project.id)
+    await removeProjectInfo(project.id)
+    // Same queue as saveProjectLlmOverride, so a pending save cannot
+    // write the entry back after it is removed.
+    const write = projectLlmOverrideWrite.then(() =>
+      deleteProjectEntry(PROJECT_LLM_OVERRIDES_KEY, project.id),
+    )
+    projectLlmOverrideWrite = write.catch(() => {})
+    await write
+  }
+  await removeFromRecentProjects(project.path)
 }
 
 const LANGUAGE_KEY = "language"
