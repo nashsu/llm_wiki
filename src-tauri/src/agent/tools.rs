@@ -1309,6 +1309,7 @@ pub async fn run_web_search(
         "ollama" => ollama_search(&client, query, &config, max_results).await?,
         "brave" => brave_search(&client, query, &config, max_results).await?,
         "bocha" => bocha_search(&client, query, &config, max_results).await?,
+        "parallel" => parallel_search(query).await?,
         "serpapi" => serpapi_search(&client, query, &config, max_results).await?,
         other => {
             return Err(format!(
@@ -1978,6 +1979,23 @@ fn parse_bocha_results(value: Value) -> Vec<WebSearchItem> {
                 .to_string(),
         })
         .collect()
+}
+
+async fn parallel_search(query: &str) -> Result<Vec<WebSearchItem>, String> {
+    let items = super::parallel_search::search(
+        super::parallel_search::PARALLEL_MCP_URL,
+        query,
+        std::time::Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS),
+    )
+    .await?;
+    Ok(items
+        .into_iter()
+        .map(|item| WebSearchItem {
+            title: item.title,
+            url: item.url,
+            snippet: item.snippet,
+        })
+        .collect())
 }
 
 async fn serpapi_search(

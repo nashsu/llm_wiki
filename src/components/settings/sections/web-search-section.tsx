@@ -69,6 +69,14 @@ const SEARCH_PROVIDERS = [
     keyPlaceholder: "Enter your Bocha API key (open.bocha.cn)",
     configKind: "key",
   },
+  {
+    id: "parallel",
+    label: "Parallel Search",
+    hint: "Key-free web search via Parallel's public MCP server",
+    details:
+      "Uses Parallel's free, rate-limited public MCP server (mcp.parallel.ai) without an API key. Deep Research, the test button, and the Agent's web.search tool send only the search query, with an llm-wiki User-Agent. site: filters are also applied locally. If Parallel is rate-limited or unreachable, the search fails with an error and no other provider is used. Turn this off or pick another provider to stop sending queries to Parallel.",
+    configKind: "none",
+  },
 ] as const
 
 export function WebSearchSection() {
@@ -387,6 +395,10 @@ export function WebSearchSection() {
                         {t("settings.sections.webSearch.firecrawlHint")}
                       </p>
                     </div>
+                  ) : provider.id === "parallel" ? (
+                    <p className="text-xs text-muted-foreground">
+                      {provider.details}
+                    </p>
                   ) : provider.configKind === "url" ? (
                     <div className="space-y-2">
                       <Label>{t("settings.sections.webSearch.instanceUrl")}</Label>
