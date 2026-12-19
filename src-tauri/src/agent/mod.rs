@@ -8,6 +8,7 @@
 pub mod cancel;
 pub mod context;
 pub mod events;
+pub mod parallel_search;
 pub mod permissions;
 pub mod provider;
 pub mod router;

@@ -69,6 +69,7 @@ export type SearchProvider =
   | "ollama"
   | "brave"
   | "bocha"
+  | "parallel"
   | "firecrawl"
   | "none"
 export type DeepResearchSource = "web" | "anytxt" | "both"

@@ -44,7 +44,7 @@ export const SEARXNG_CATEGORY_OPTIONS: { value: SearXngCategory; label: string; 
 
 export function resolveSearchConfig(config: SearchApiConfig): SearchApiConfig {
   const providerConfigs: SearchProviderConfigs = config.providerConfigs ?? {
-    ...(config.provider !== "none" && config.provider !== "ollama" && config.provider !== "firecrawl" && config.apiKey
+    ...(config.provider !== "none" && config.provider !== "ollama" && config.provider !== "firecrawl" && config.provider !== "parallel" && config.apiKey
       ? {
           [config.provider]: {
             apiKey: config.apiKey,
@@ -112,7 +112,7 @@ export function hasConfiguredSearchProvider(config: SearchApiConfig): boolean {
   if (resolved.provider === "none") return false
   if (resolved.provider === "searxng") return Boolean(resolved.searXngUrl?.trim())
   if (resolved.provider === "ollama") return Boolean(resolved.apiKey?.trim())
-  if (resolved.provider === "firecrawl") return true
+  if (resolved.provider === "firecrawl" || resolved.provider === "parallel") return true
   return Boolean(resolved.apiKey?.trim())
 }
 
