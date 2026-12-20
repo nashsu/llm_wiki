@@ -39,7 +39,11 @@
   "welcome": {
     "newProject": "Новый проект",
     "openProject": "Открыть проект",
-    "recentProjects": "Недавние проекты"
+    "recentProjects": "Недавние проекты",
+    "folderMissing": "Папка не найдена",
+    "forgetProject": "Удалить из списка и очистить настройки проекта",
+    "forgetProjectConfirm": "Удалить «{{name}}» из списка и очистить его сохранённые настройки? Файлы на диске не удаляются.",
+    "removeProjectFailed": "Не удалось удалить проект: {{error}}"
   },
   "sidebar": {
     "knowledge": "Знания",

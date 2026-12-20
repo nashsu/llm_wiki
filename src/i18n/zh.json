@@ -39,7 +39,11 @@
   "welcome": {
     "newProject": "新建项目",
     "openProject": "打开项目",
-    "recentProjects": "最近项目"
+    "recentProjects": "最近项目",
+    "folderMissing": "找不到文件夹",
+    "forgetProject": "从列表移除并清除此项目的设置",
+    "forgetProjectConfirm": "从列表移除“{{name}}”并清除它保存的设置？不会删除磁盘上的任何文件。",
+    "removeProjectFailed": "无法移除项目：{{error}}"
   },
   "sidebar": {
     "knowledge": "知识库",

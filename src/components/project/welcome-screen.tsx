@@ -1,9 +1,15 @@
 import { useEffect, useState } from "react"
-import { FolderOpen, Plus, Clock, X } from "lucide-react"
+import { FolderOpen, Plus, Clock, X, AlertTriangle } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { getRecentProjects, removeFromRecentProjects } from "@/lib/project-store"
+import {
+  findMissingProjectPaths,
+  forgetProject,
+  getRecentProjects,
+  removeFromRecentProjects,
+} from "@/lib/project-store"
 import type { WikiProject } from "@/types/wiki"
 import { useTranslation } from "react-i18next"
+import { useAppDialog } from "@/stores/app-dialog-store"
 
 interface WelcomeScreenProps {
   onCreateProject: () => void
@@ -17,17 +23,56 @@ export function WelcomeScreen({
   onSelectProject,
 }: WelcomeScreenProps) {
   const { t } = useTranslation()
+  const appDialog = useAppDialog()
   const [recentProjects, setRecentProjects] = useState<WikiProject[]>([])
+  const [missingPaths, setMissingPaths] = useState<Set<string>>(new Set())
+
+  async function refresh() {
+    const recents = await getRecentProjects()
+    setRecentProjects(recents)
+    setMissingPaths(await findMissingProjectPaths(recents))
+  }
 
   useEffect(() => {
-    getRecentProjects().then(setRecentProjects).catch(() => {})
+    refresh().catch(() => {})
   }, [])
 
-  async function handleRemoveRecent(e: React.MouseEvent, path: string) {
+  async function handleSelect(proj: WikiProject) {
+    // A row marked missing may have come back (e.g. a drive mounted late).
+    if (missingPaths.has(proj.path)) {
+      if ((await findMissingProjectPaths([proj])).has(proj.path)) return
+      setMissingPaths((prev) => {
+        const next = new Set(prev)
+        next.delete(proj.path)
+        return next
+      })
+    }
+    onSelectProject(proj)
+  }
+
+  async function handleRemoveRecent(e: React.SyntheticEvent, proj: WikiProject) {
     e.stopPropagation()
-    await removeFromRecentProjects(path)
-    const updated = await getRecentProjects()
-    setRecentProjects(updated)
+    try {
+      // Only a project whose folder is gone loses its settings (forgetProject
+      // re-checks); removing a live project keeps them for when it is reopened.
+      if (missingPaths.has(proj.path)) {
+        const confirmed = await appDialog.confirm({
+          message: t("welcome.forgetProjectConfirm", { name: proj.name }),
+          variant: "destructive",
+        })
+        if (!confirmed) return
+        await forgetProject(proj)
+      } else {
+        await removeFromRecentProjects(proj.path)
+      }
+    } catch (err) {
+      // forgetProject removes the list entry last, so the row is still
+      // there after a failure and X can be retried.
+      console.error("[welcome] failed to remove project:", err)
+      await appDialog.alert({ message: t("welcome.removeProjectFailed", { error: String(err) }) })
+    } finally {
+      await refresh().catch(() => {})
+    }
   }
 
   return (
@@ -58,31 +103,48 @@ export function WelcomeScreen({
               {t("welcome.recentProjects")}
             </div>
             <div className="rounded-lg border">
-              {recentProjects.map((proj) => (
-                <button
-                  key={proj.path}
-                  onClick={() => onSelectProject(proj)}
-                  className="group flex w-full items-center justify-between border-b px-4 py-3 text-left transition-colors last:border-b-0 hover:bg-accent"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium">{proj.name}</div>
-                    <div className="truncate text-xs text-muted-foreground">
-                      {proj.path}
-                    </div>
-                  </div>
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={(e) => handleRemoveRecent(e, proj.path)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") handleRemoveRecent(e as unknown as React.MouseEvent, proj.path)
-                    }}
-                    className="ml-2 shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-destructive/10 group-hover:opacity-100"
+              {recentProjects.map((proj) => {
+                const missing = missingPaths.has(proj.path)
+                return (
+                  <button
+                    key={proj.path}
+                    onClick={() => void handleSelect(proj)}
+                    className={`group flex w-full items-center justify-between border-b px-4 py-3 text-left transition-colors last:border-b-0 ${
+                      missing ? "cursor-default" : "hover:bg-accent"
+                    }`}
                   >
-                    <X className="h-3.5 w-3.5 text-muted-foreground" />
-                  </div>
-                </button>
-              ))}
+                    <div className={`min-w-0 flex-1 ${missing ? "opacity-60" : ""}`}>
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-sm font-medium">{proj.name}</span>
+                        {missing && (
+                          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                            <AlertTriangle className="h-3 w-3" />
+                            {t("welcome.folderMissing")}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-xs text-muted-foreground">
+                        {proj.path}
+                      </div>
+                    </div>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      title={missing ? t("welcome.forgetProject") : undefined}
+                      aria-label={missing ? t("welcome.forgetProject") : undefined}
+                      onClick={(e) => handleRemoveRecent(e, proj)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleRemoveRecent(e, proj)
+                      }}
+                      className={`ml-2 shrink-0 rounded p-1 transition-opacity hover:bg-destructive/10 ${
+                        missing ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
+                      <X className="h-3.5 w-3.5 text-muted-foreground" />
+                    </div>
+                  </button>
+                )
+              })}
             </div>
           </div>
         )}
