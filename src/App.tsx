@@ -532,12 +532,13 @@ function App() {
         useWikiStore.getState().setSourceWatchConfig(config)
         useWikiStore.getState().setSourceWatchAllProjects(allProjects)
         if (config.enabled) {
-          startProjectFileSync(proj, config).catch((err) =>
+          await startProjectFileSync(proj, config).catch((err) =>
             console.error("Failed to start project file sync:", err)
           )
         } else {
-          stopProjectFileSync().catch(() => {})
+          await stopProjectFileSync().catch(() => {})
         }
+        if (!isCurrentProject(proj)) return
         if (allProjects) {
           startAllProjectFileSync(proj)
         } else {

@@ -1719,4 +1719,50 @@ describe("ingest-queue — multi-project background concurrent ingest", () => {
     expect(getBackgroundQueueSummary().processing).toBe(0)
     await stopAllBackgroundQueues()
   })
+
+  it("does not run a background task if its source is discarded while awaiting bucket save", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    const diskQueues = new Map<string, string>()
+    let releaseFirstBgSave: () => void = () => {}
+    let interceptedBgSave = false
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      diskQueues.set(path, content)
+      if (!interceptedBgSave && path.startsWith(TEST_PATH_B) && content.includes('"processing"')) {
+        interceptedBgSave = true
+        await new Promise<void>((resolve) => {
+          releaseFirstBgSave = resolve
+        })
+      }
+    })
+    mockReadFile.mockImplementation(async (path: string) => {
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+    mockAutoIngest.mockResolvedValue(["wiki/sources/should-not-run.md"])
+
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/deleted-mid-save.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => interceptedBgSave)
+
+    const discardPromise = discardInactiveProjectTasksForSources(
+      TEST_ID_B,
+      TEST_PATH_B,
+      ["raw/sources/deleted-mid-save.pdf"],
+    )
+    releaseFirstBgSave()
+    const removed = await discardPromise
+    await flushMicrotasks(20)
+
+    expect(removed).toBe(1)
+    expect(mockAutoIngest).not.toHaveBeenCalled()
+    expect(getBackgroundQueueSummary()).toEqual({
+      activeProjects: 0,
+      pending: 0,
+      processing: 0,
+      failed: 0,
+    })
+    await stopAllBackgroundQueues()
+  })
 })

@@ -88,6 +88,8 @@ const mocks = vi.hoisted(() => {
     enqueueBatch: vi.fn(async () => []),
     enqueueInactiveProjectBatch: vi.fn(async () => []),
     discardInactiveProjectTasksForSources: vi.fn(async () => 0),
+    setBackgroundMultiProjectIngestEnabled: vi.fn(),
+    wakeBackgroundProjectQueue: vi.fn(async () => undefined),
     getRecentProjects: vi.fn(async (): Promise<Array<{
       id: string
       name: string
@@ -149,6 +151,8 @@ vi.mock("@/lib/ingest-queue", () => ({
   enqueueBatch: mocks.enqueueBatch,
   enqueueInactiveProjectBatch: mocks.enqueueInactiveProjectBatch,
   discardInactiveProjectTasksForSources: mocks.discardInactiveProjectTasksForSources,
+  setBackgroundMultiProjectIngestEnabled: mocks.setBackgroundMultiProjectIngestEnabled,
+  wakeBackgroundProjectQueue: mocks.wakeBackgroundProjectQueue,
 }))
 
 vi.mock("@/lib/project-store", () => ({
@@ -1090,6 +1094,97 @@ describe("project file sync", () => {
       expect.anything(),
       true,
     )
+    stopAllProjectFileSync()
+  })
+
+  it("does not stop the active project watcher when saving settings with multi-project sync enabled", async () => {
+    const g = globalThis as unknown as { window?: Record<string, unknown> }
+    const hadWindow = "window" in g && g.window !== undefined
+    const prevWindow = g.window
+    g.window = { ...(prevWindow ?? {}), __TAURI_INTERNALS__: {} }
+    try {
+      const {
+        startProjectFileSync,
+        startAllProjectFileSync,
+        stopAllProjectFileSync,
+      } = await import("@/lib/project-file-sync")
+      const { normalizeSourceWatchConfig } = await import("@/lib/source-watch-config")
+      const { useWikiStore } = await import("@/stores/wiki-store")
+      const projectA = { id: "A", name: "A", path: "/tmp/a" }
+      const projectB = { id: "B", name: "B", path: "/tmp/b" }
+      const enabledCfg = normalizeSourceWatchConfig({ enabled: true, autoIngest: true })
+      useWikiStore.getState().setProject(projectA)
+      mocks.getRecentProjects.mockResolvedValue([projectA, projectB])
+      mocks.startProjectFileWatcher.mockResolvedValue({
+        queue: { version: 1, tasks: [] },
+        changedTasks: [],
+      })
+
+      await startProjectFileSync(projectA, enabledCfg)
+      startAllProjectFileSync(projectA)
+      await vi.waitFor(() =>
+        expect(mocks.startProjectFileWatcher).toHaveBeenCalledWith(
+          "B",
+          "/tmp/b",
+          expect.anything(),
+          true,
+        ),
+      )
+
+      mocks.stopProjectFileWatcher.mockClear()
+
+      // Simulate saving Settings on active project A while multi-project sync is on
+      await startProjectFileSync(projectA, enabledCfg)
+      startAllProjectFileSync(projectA)
+
+      expect(mocks.stopProjectFileWatcher).not.toHaveBeenCalledWith("A")
+      stopAllProjectFileSync()
+    } finally {
+      if (hadWindow) {
+        g.window = prevWindow
+      } else {
+        delete g.window
+      }
+    }
+  })
+
+  it("rolls back handled task keys when background enqueue fails so retries are not swallowed", async () => {
+    const { startAllProjectFileSync, stopAllProjectFileSync } = await import("@/lib/project-file-sync")
+    const active = { id: "A", name: "A", path: "/tmp/a" }
+    const inactive = { id: "B", name: "B", path: "/tmp/b" }
+    const sameTask = {
+      id: "bg-retry-1",
+      projectId: "B",
+      path: "raw/sources/flaky.pdf",
+      kind: "created" as const,
+      status: "done" as const,
+      createdAt: 1,
+      updatedAt: 1,
+      retryCount: 0,
+      needsRerun: false,
+    }
+    mocks.getRecentProjects.mockResolvedValue([inactive])
+    mocks.rescanProjectFiles.mockResolvedValue({
+      queue: { version: 1, tasks: [] },
+      changedTasks: [sameTask],
+    })
+    mocks.enqueueInactiveProjectBatch
+      .mockRejectedValueOnce(new Error("transient io error"))
+      .mockResolvedValueOnce([])
+
+    startAllProjectFileSync(active)
+    await vi.waitFor(() => {
+      expect(mocks.invalidateProjectFileSnapshotPaths).toHaveBeenCalledWith(
+        "/tmp/b",
+        ["raw/sources/flaky.pdf"],
+      )
+    })
+
+    // Restarting background sync / next scan with the exact same id:version must retry
+    startAllProjectFileSync(active)
+    await vi.waitFor(() => {
+      expect(mocks.enqueueInactiveProjectBatch).toHaveBeenCalledTimes(2)
+    })
     stopAllProjectFileSync()
   })
 })

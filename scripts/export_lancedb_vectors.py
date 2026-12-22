@@ -34,7 +34,11 @@ def main() -> None:
     import lancedb  # type: ignore
 
     db = lancedb.connect(lancedb_dir)
-    tables = db.table_names()
+    if hasattr(db, "list_tables"):
+        tables_resp = db.list_tables()
+        tables = list(getattr(tables_resp, "tables", tables_resp))
+    else:
+        tables = list(db.table_names())
     table_name = (
         "wiki_chunks_v2"
         if "wiki_chunks_v2" in tables
@@ -46,23 +50,25 @@ def main() -> None:
 
     table = db.open_table(table_name)
     arrow_tbl = table.to_arrow()
-    rows = arrow_tbl.to_pylist()
     count = 0
     with open(out_path, "w", encoding="utf-8") as f:
-        for row in rows:
-            vec = row.get("vector")
-            page_id = row.get("page_id")
-            if not page_id or not vec:
-                continue
-            item = {
-                "page_id": page_id,
-                "chunk_index": int(row.get("chunk_index", 0)),
-                "chunk_text": str(row.get("chunk_text") or ""),
-                "heading_path": str(row.get("heading_path") or ""),
-                "vector": [float(x) for x in vec],
-            }
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
-            count += 1
+        for batch in arrow_tbl.to_batches(max_chunksize=1024):
+            for row in batch.to_pylist():
+                vec = row.get("vector")
+                page_id = row.get("page_id")
+                if not page_id or not vec:
+                    continue
+                raw_chunk_idx = row.get("chunk_index")
+                chunk_idx = int(raw_chunk_idx) if raw_chunk_idx is not None else 0
+                item = {
+                    "page_id": page_id,
+                    "chunk_index": chunk_idx,
+                    "chunk_text": str(row.get("chunk_text") or ""),
+                    "heading_path": str(row.get("heading_path") or ""),
+                    "vector": [float(x) for x in vec],
+                }
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+                count += 1
 
     print(f"已从 {table_name} 导出 {count} 条向量至: {out_path}")
     print("打开新版 LLM Wiki 加载该项目时将自动导入 SQLite 向量库。")

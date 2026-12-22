@@ -1059,7 +1059,19 @@ fn apply_extra_request_body(
         return;
     };
     for (key, value) in extra {
-        if !protected_keys.iter().any(|k| *k == key.as_str()) {
+        if protected_keys.iter().any(|k| *k == key.as_str()) {
+            continue;
+        }
+        if let (Some(existing_map), Some(extra_map)) = (
+            obj.get_mut(key).and_then(Value::as_object_mut),
+            value.as_object(),
+        ) {
+            for (sub_k, sub_v) in extra_map {
+                if !matches!(sub_k.as_str(), "__proto__" | "constructor" | "prototype") {
+                    existing_map.insert(sub_k.clone(), sub_v.clone());
+                }
+            }
+        } else {
             obj.insert(key.clone(), value.clone());
         }
     }
@@ -1745,5 +1757,20 @@ mod tests {
 
         assert_eq!(full, "煤矿");
         assert_eq!(deltas, vec!["煤矿"]);
+    }
+
+    #[test]
+    fn google_body_shallow_merges_generation_config_preserving_max_output_tokens() {
+        let mut cfg = config("google");
+        cfg.model = "gemini-2.5-pro".to_string();
+        cfg.extra_request_body.insert(
+            "generationConfig".into(),
+            json!({ "temperature": 0.2, "topP": 0.9 }),
+        );
+        let client = LlmClient::new(cfg).unwrap();
+        let body = client.google_body("sys", "usr", &[]);
+        assert!(body["generationConfig"]["maxOutputTokens"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(body["generationConfig"]["temperature"], 0.2);
+        assert_eq!(body["generationConfig"]["topP"], 0.9);
     }
 }

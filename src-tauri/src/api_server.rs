@@ -223,6 +223,36 @@ fn process_request(app: AppHandle, mut request: tiny_http::Request) {
         })
         .collect();
 
+    let (path, query) = split_url(&url);
+    if path == "/mcp" || path == format!("{API_PREFIX}/mcp") {
+        if !api_enabled(&app) {
+            respond_error(
+                request,
+                503,
+                "API server is disabled in Settings → API Server",
+                origin.as_deref(),
+            );
+            return;
+        }
+        if !api_mcp_enabled(&app) {
+            respond_error(
+                request,
+                503,
+                "MCP server is disabled in Settings → API Server",
+                origin.as_deref(),
+            );
+            return;
+        }
+        if !is_authorized(&app, query, &headers) {
+            respond_error(request, 401, "Unauthorized", origin.as_deref());
+            return;
+        }
+        if method != Method::Get && method != Method::Post {
+            respond_error(request, 405, "Method not allowed", origin.as_deref());
+            return;
+        }
+    }
+
     let body = match read_body(&mut request, body_limit_for_request(&method, &url)) {
         Ok(body) => body,
         Err(err) => {
@@ -231,7 +261,6 @@ fn process_request(app: AppHandle, mut request: tiny_http::Request) {
         }
     };
 
-    let (path, query) = split_url(&url);
     if wants_streaming_chat(&method, &path, &body, &headers) {
         if !api_enabled(&app) {
             respond_error(
@@ -282,6 +311,7 @@ fn process_request(app: AppHandle, mut request: tiny_http::Request) {
     respond_json(request, response.status, response.body, origin.as_deref());
 }
 
+#[derive(Debug)]
 pub(crate) struct ApiResponse {
     pub(crate) status: u16,
     pub(crate) body: Value,
@@ -1901,16 +1931,11 @@ fn handle_write_page(app: &AppHandle, project_id: &str, body: &str) -> ApiRespon
         &req.content,
         req.allow_overwrite,
     ) {
-        Ok(result) => {
-            commands::search_index::invalidate_project_index_for_path(
-                &Path::new(&project.path).join(&req.path),
-            );
-            ok(json!({
-                "ok": true,
-                "projectId": project.id,
-                "result": result,
-            }))
-        }
+        Ok(result) => ok(json!({
+            "ok": true,
+            "projectId": project.id,
+            "result": result,
+        })),
         Err(error) => {
             let lower = error.to_ascii_lowercase();
             let status = if lower.contains("without allowoverwrite") {
@@ -2057,6 +2082,18 @@ pub(crate) fn mcp_search_project(app: &AppHandle, project_id: &str, body: &str) 
     handle_search(app, project_id, body)
 }
 
+const CROSS_PROJECT_RRF_K: f64 = 60.0;
+
+fn compute_cross_project_fusion_score(rank_zero_based: usize, raw_score: f64, project_max_score: f64) -> f64 {
+    let rank_rrf = 1.0 / (CROSS_PROJECT_RRF_K + (rank_zero_based + 1) as f64);
+    let local_norm = if project_max_score > 0.0 && raw_score.is_finite() {
+        (raw_score / project_max_score).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    rank_rrf * (0.5 + 0.5 * local_norm)
+}
+
 pub(crate) fn mcp_search_all_projects(
     app: &AppHandle,
     query: &str,
@@ -2072,6 +2109,7 @@ pub(crate) fn mcp_search_all_projects(
             "ok": true,
             "query": query,
             "projectCount": 0,
+            "projectModes": {},
             "results": [],
         }));
     }
@@ -2085,6 +2123,7 @@ pub(crate) fn mcp_search_all_projects(
             Err(_) => None,
         };
     let mut combined: Vec<(f64, Value)> = Vec::new();
+    let mut project_modes = serde_json::Map::new();
     let per_project_k = top_k.clamp(1, MAX_SEARCH_RESULTS);
     for project in &projects {
         if let Ok(search) = tauri::async_runtime::block_on(commands::search::search_project_inner(
@@ -2094,15 +2133,26 @@ pub(crate) fn mcp_search_all_projects(
             include_content,
             query_embedding.clone(),
         )) {
-            for hit in search.results {
-                let score = hit.score;
+            project_modes.insert(project.id.clone(), json!(search.mode));
+            let max_score = search
+                .results
+                .iter()
+                .map(|h| h.score)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .fold(0.0_f64, f64::max);
+            for (rank, hit) in search.results.into_iter().enumerate() {
+                let raw_score = hit.score;
+                let fusion_score = compute_cross_project_fusion_score(rank, raw_score, max_score);
                 let mut item = serde_json::to_value(&hit).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = item.as_object_mut() {
+                    obj.insert("score".to_string(), json!(fusion_score));
+                    obj.insert("projectRawScore".to_string(), json!(raw_score));
+                    obj.insert("searchMode".to_string(), json!(search.mode));
                     obj.insert("projectId".to_string(), json!(project.id));
                     obj.insert("projectName".to_string(), json!(project.name));
                     obj.insert("projectPath".to_string(), json!(project.path));
                 }
-                combined.push((score, item));
+                combined.push((fusion_score, item));
             }
         }
     }
@@ -2116,6 +2166,7 @@ pub(crate) fn mcp_search_all_projects(
         "ok": true,
         "query": query,
         "projectCount": projects.len(),
+        "projectModes": project_modes,
         "results": results,
     }))
 }
@@ -2767,12 +2818,36 @@ pub(crate) fn invalidate_graph_cache_for_path(path: &Path) {
     let Some(cache) = GRAPH_CACHE.get() else {
         return;
     };
-    let norm_target = path.to_string_lossy().replace('\\', "/");
+    let raw_target = path.to_string_lossy().replace('\\', "/");
+    let canonical_target = fs::canonicalize(path)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+    let matches_prefix = |target: &str, prefix: &str| {
+        let trimmed = prefix.trim_end_matches('/');
+        target == trimmed || target.starts_with(&format!("{trimmed}/"))
+    };
     if let Ok(mut guard) = cache.lock() {
         guard.retain(|proj_key, _| {
             let prefix = proj_key.replace('\\', "/");
-            let prefix = prefix.trim_end_matches('/');
-            !(norm_target == prefix || norm_target.starts_with(&format!("{prefix}/")))
+            if matches_prefix(&raw_target, &prefix) {
+                return false;
+            }
+            if let Some(ref ct) = canonical_target {
+                if matches_prefix(ct, &prefix) {
+                    return false;
+                }
+            }
+            if let Ok(canon_proj) = fs::canonicalize(proj_key) {
+                let cp = canon_proj.to_string_lossy().replace('\\', "/");
+                if matches_prefix(&raw_target, &cp)
+                    || canonical_target
+                        .as_deref()
+                        .is_some_and(|ct| matches_prefix(ct, &cp))
+                {
+                    return false;
+                }
+            }
+            true
         });
     }
 }
@@ -3168,7 +3243,7 @@ fn handle_rescan(app: &AppHandle, project_id: &str) -> ApiResponse {
     };
     invalidate_graph_cache(&project.path);
     let source_watch_config = load_source_watch_config(app, &project.id);
-    match commands::file_sync::rescan_project_files(
+    match commands::file_sync::rescan_project_files_sync(
         app.clone(),
         project.id.clone(),
         project.path.clone(),
@@ -4370,5 +4445,19 @@ mod tests {
         assert_eq!(config.model, "live-model");
         assert_eq!(config.api_key, "live-secret");
         assert_eq!(config.custom_endpoint, "https://live.example/v1");
+    }
+
+    #[test]
+    fn cross_project_fusion_keeps_hybrid_rrf_and_keyword_scores_comparable() {
+        // Vault A (hybrid RRF, max ~0.0328) rank #1 vs Vault B (keyword raw score 12.0) rank #2 (weak hit 2.0)
+        let vault_a_rank1 = compute_cross_project_fusion_score(0, 0.0328, 0.0328);
+        let vault_b_rank1 = compute_cross_project_fusion_score(0, 12.0, 12.0);
+        let vault_b_weak_rank2 = compute_cross_project_fusion_score(1, 2.0, 12.0);
+
+        assert!((vault_a_rank1 - vault_b_rank1).abs() < 1e-9);
+        assert!(
+            vault_a_rank1 > vault_b_weak_rank2,
+            "hybrid RRF rank-1 ({vault_a_rank1}) must outrank keyword-only weak rank-2 ({vault_b_weak_rank2})"
+        );
     }
 }

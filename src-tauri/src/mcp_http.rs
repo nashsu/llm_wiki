@@ -286,6 +286,29 @@ pub fn handle_mcp_info(app: &AppHandle, headers: &[(String, String)]) -> ApiResp
     }
 }
 
+fn validate_jsonrpc_envelope(parsed: &Value) -> Result<(Option<Value>, &str), ApiResponse> {
+    let Some(obj) = parsed.as_object() else {
+        return Err(jsonrpc_err(
+            Value::Null,
+            -32600,
+            "Invalid JSON-RPC request: expected JSON object",
+        ));
+    };
+    let id = obj.get("id").cloned();
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    else {
+        return Err(jsonrpc_err(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid JSON-RPC request: missing method",
+        ));
+    };
+    Ok((id, method))
+}
+
 pub fn handle_mcp_rpc(
     app: &AppHandle,
     body: &str,
@@ -297,21 +320,17 @@ pub fn handle_mcp_rpc(
         Err(e) => return jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")),
     };
 
-    let has_id = parsed.get("id").is_some();
-    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-    let Some(method) = parsed.get("method").and_then(Value::as_str) else {
-        if !has_id {
-            return jsonrpc_accepted_empty();
-        }
-        return jsonrpc_err(id, -32600, "Invalid JSON-RPC request: missing method");
+    let (maybe_id, method) = match validate_jsonrpc_envelope(&parsed) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     // Per JSON-RPC 2.0 and MCP 2025-03-26 Streamable HTTP specification,
-    // notifications (messages without an `id` field) MUST NOT receive a
-    // JSON-RPC response payload; return 202 Accepted with an empty body.
-    if !has_id {
+    // notifications (valid request objects with a method and without an `id` field)
+    // MUST NOT receive a JSON-RPC response payload; return 202 Accepted with an empty body.
+    let Some(id) = maybe_id else {
         return jsonrpc_accepted_empty();
-    }
+    };
 
     match method {
         "initialize" => jsonrpc_ok(
@@ -558,5 +577,23 @@ mod tests {
         let resp = jsonrpc_accepted_empty();
         assert_eq!(resp.status, 202);
         assert!(resp.body.is_null());
+    }
+
+    #[test]
+    fn jsonrpc_envelope_rejects_arrays_and_missing_method_without_id() {
+        let arr = json!([{"jsonrpc": "2.0", "method": "ping", "id": 1}]);
+        let err_arr = validate_jsonrpc_envelope(&arr).unwrap_err();
+        assert_eq!(err_arr.status, 200);
+        assert_eq!(err_arr.body["error"]["code"], -32600);
+
+        let no_method = json!({"jsonrpc": "2.0"});
+        let err_missing = validate_jsonrpc_envelope(&no_method).unwrap_err();
+        assert_eq!(err_missing.status, 200);
+        assert_eq!(err_missing.body["error"]["code"], -32600);
+
+        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let (id, method) = validate_jsonrpc_envelope(&notif).unwrap();
+        assert!(id.is_none());
+        assert_eq!(method, "notifications/initialized");
     }
 }

@@ -175,6 +175,59 @@ fn parse_models_response(provider: &str, json: &Value) -> Vec<String> {
     ids.into_iter().collect()
 }
 
+fn build_model_request_headers(
+    provider: &str,
+    api_mode: &str,
+    api_key: Option<&str>,
+    custom_headers: Option<&HashMap<String, String>>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Some(custom) = custom_headers {
+        for (k, v) in custom {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                headers.insert(hn, hv);
+            }
+        }
+    }
+
+    let api_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+
+    if provider == "google" {
+        let key_header = HeaderName::from_static("x-goog-api-key");
+        if !headers.contains_key(&key_header) {
+            if let Some(key) = api_key {
+                if let Ok(hv) = HeaderValue::from_str(key) {
+                    headers.insert(key_header, hv);
+                }
+            }
+        }
+    } else if provider == "anthropic" || api_mode == "anthropic_messages" {
+        let version_header = HeaderName::from_static("anthropic-version");
+        if !headers.contains_key(&version_header) {
+            headers.insert(version_header, HeaderValue::from_static("2023-06-01"));
+        }
+        let key_header = HeaderName::from_static("x-api-key");
+        if !headers.contains_key(&key_header) {
+            if let Some(key) = api_key {
+                if let Ok(hv) = HeaderValue::from_str(key) {
+                    headers.insert(key_header, hv);
+                }
+            }
+        }
+    } else if !headers.contains_key(AUTHORIZATION) {
+        if let Some(key) = api_key {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                headers.insert(AUTHORIZATION, hv);
+            }
+        }
+    }
+
+    headers
+}
+
 #[tauri::command]
 pub async fn fetch_provider_models(
     request: FetchProviderModelsRequest,
@@ -194,50 +247,13 @@ pub async fn fetch_provider_models(
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
 
-    let mut headers = HeaderMap::new();
-    if let Some(custom) = &request.custom_headers {
-        for (k, v) in custom {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
-            ) {
-                headers.insert(hn, hv);
-            }
-        }
-    }
-
-    let api_key = request
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let mut req_builder = client.get(&url);
-    if provider == "google" {
-        if let Some(key) = api_key {
-            if let Ok(hv) = HeaderValue::from_str(key) {
-                headers.insert(HeaderName::from_static("x-goog-api-key"), hv);
-            }
-        }
-    } else if provider == "anthropic" || api_mode == "anthropic_messages" {
-        headers.insert(
-            HeaderName::from_static("anthropic-version"),
-            HeaderValue::from_static("2023-06-01"),
-        );
-        if let Some(key) = api_key {
-            if let Ok(hv) = HeaderValue::from_str(key) {
-                headers.insert(HeaderName::from_static("x-api-key"), hv);
-            }
-        }
-    } else {
-        if let Some(key) = api_key {
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                headers.insert(AUTHORIZATION, hv);
-            }
-        }
-    }
-
-    req_builder = req_builder.headers(headers);
+    let headers = build_model_request_headers(
+        &provider,
+        &api_mode,
+        request.api_key.as_deref(),
+        request.custom_headers.as_ref(),
+    );
+    let req_builder = client.get(&url).headers(headers);
     let res = req_builder
         .send()
         .await
@@ -348,5 +364,34 @@ mod tests {
             &serde_json::json!({"models": [{"name": "qwen3:32b"}, {"name": "deepseek-r1:14b"}]}),
         );
         assert_eq!(ollama_models, vec!["deepseek-r1:14b", "qwen3:32b"]);
+    }
+
+    #[test]
+    fn custom_auth_headers_are_not_overwritten_by_api_key() {
+        let mut custom = HashMap::new();
+        custom.insert("Authorization".into(), "Token custom-proxy-token".into());
+        let headers = build_model_request_headers(
+            "openai",
+            "",
+            Some("fallback-key"),
+            Some(&custom),
+        );
+        assert_eq!(
+            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+            Some("Token custom-proxy-token")
+        );
+
+        let mut custom_google = HashMap::new();
+        custom_google.insert("x-goog-api-key".into(), "custom-google-key".into());
+        let g_headers = build_model_request_headers(
+            "google",
+            "",
+            Some("fallback-google"),
+            Some(&custom_google),
+        );
+        assert_eq!(
+            g_headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+            Some("custom-google-key")
+        );
     }
 }

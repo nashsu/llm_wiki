@@ -41,7 +41,7 @@ static NEXT_WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub struct FileSyncState {
-    inner: Mutex<FileSyncInner>,
+    inner: Arc<Mutex<FileSyncInner>>,
 }
 
 struct ProjectWatcherEntry {
@@ -218,45 +218,74 @@ struct FileSyncPayload {
 }
 
 #[tauri::command]
-pub fn start_project_file_watcher(
+pub async fn start_project_file_watcher(
     app: AppHandle,
-    state: State<FileSyncState>,
+    state: State<'_, FileSyncState>,
     project_id: String,
     project_path: String,
     source_watch_config: Option<SourceWatchConfig>,
     keep_existing: Option<bool>,
 ) -> Result<FileChangeRescanResult, String> {
-    run_guarded("start_project_file_watcher", || {
-        let root = PathBuf::from(project_path);
-        let source_watch_config = normalize_source_watch_config(source_watch_config);
-        let keep_other_watchers = keep_existing.unwrap_or(false);
-        if !keep_other_watchers {
-            invalidate_all_watcher_generations();
-        }
-        let watcher_generation = next_project_watcher_generation(&project_id);
-        ensure_sync_dir(&root)?;
-        with_queue_lock(&root, || reset_processing_tasks(&root, &project_id))?;
-        enqueue_startup_rescan_changes(&root, &project_id, &source_watch_config)?;
-        let changed_tasks = process_queue(&app, &root, &project_id)?;
+    let state_inner = Arc::clone(&state.inner);
+    tokio::task::spawn_blocking(move || {
+        run_guarded("start_project_file_watcher", || {
+            let root = PathBuf::from(project_path);
+            let source_watch_config = normalize_source_watch_config(source_watch_config);
+            let keep_other_watchers = keep_existing.unwrap_or(false);
+            if !keep_other_watchers {
+                invalidate_all_watcher_generations();
+            }
+            let watcher_generation = next_project_watcher_generation(&project_id);
+            ensure_sync_dir(&root)?;
+            with_queue_lock(&root, || reset_processing_tasks(&root, &project_id))?;
+            enqueue_startup_rescan_changes(&root, &project_id, &source_watch_config)?;
+            let changed_tasks = process_queue(&app, &root, &project_id)?;
 
-        let (tx, rx) = mpsc::sync_channel::<PathBuf>(8_192);
-        let app_for_thread = app.clone();
-        let root_for_thread = root.clone();
-        let project_for_thread = project_id.clone();
-        let config_for_thread = source_watch_config.clone();
-        std::thread::spawn(move || {
-            let mut pending = BTreeSet::<PathBuf>::new();
-            let mut last_periodic_rescan = now_ms();
-            loop {
-                match rx.recv_timeout(Duration::from_millis(700)) {
-                    Ok(path) => {
-                        pending.insert(path);
-                        while let Ok(path) = rx.try_recv() {
+            let (tx, rx) = mpsc::sync_channel::<PathBuf>(8_192);
+            let app_for_thread = app.clone();
+            let root_for_thread = root.clone();
+            let project_for_thread = project_id.clone();
+            let config_for_thread = source_watch_config.clone();
+            std::thread::spawn(move || {
+                let mut pending = BTreeSet::<PathBuf>::new();
+                let mut last_periodic_rescan = now_ms();
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(700)) {
+                        Ok(path) => {
                             pending.insert(path);
+                            while let Ok(path) = rx.try_recv() {
+                                pending.insert(path);
+                            }
                         }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if pending.is_empty() {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if pending.is_empty() {
+                                maybe_periodic_rescan(
+                                    &app_for_thread,
+                                    &root_for_thread,
+                                    &project_for_thread,
+                                    &config_for_thread,
+                                    watcher_generation,
+                                    &mut last_periodic_rescan,
+                                );
+                                continue;
+                            }
+                            let paths = pending.iter().cloned().collect::<Vec<_>>();
+                            pending.clear();
+                            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                handle_changed_paths(
+                                    &app_for_thread,
+                                    &root_for_thread,
+                                    &project_for_thread,
+                                    &config_for_thread,
+                                    watcher_generation,
+                                    paths,
+                                )
+                            }));
+                            match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => eprintln!("[file-sync] change handling failed: {err}"),
+                                Err(_) => eprintln!("[file-sync] watcher worker recovered from panic"),
+                            }
                             maybe_periodic_rescan(
                                 &app_for_thread,
                                 &root_for_thread,
@@ -265,100 +294,76 @@ pub fn start_project_file_watcher(
                                 watcher_generation,
                                 &mut last_periodic_rescan,
                             );
-                            continue;
                         }
-                        let paths = pending.iter().cloned().collect::<Vec<_>>();
-                        pending.clear();
-                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            handle_changed_paths(
-                                &app_for_thread,
-                                &root_for_thread,
-                                &project_for_thread,
-                                &config_for_thread,
-                                watcher_generation,
-                                paths,
-                            )
-                        }));
-                        match result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => eprintln!("[file-sync] change handling failed: {err}"),
-                            Err(_) => eprintln!("[file-sync] watcher worker recovered from panic"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+
+            let tx_for_watcher = tx.clone();
+            let root_for_overflow = root.clone();
+            let root_for_error = root.clone();
+            let mut watcher = RecommendedWatcher::new(
+                move |res: notify::Result<Event>| match res {
+                    Ok(event) => {
+                        if !is_content_change_event(&event.kind) {
+                            return;
                         }
-                        maybe_periodic_rescan(
-                            &app_for_thread,
-                            &root_for_thread,
-                            &project_for_thread,
-                            &config_for_thread,
-                            watcher_generation,
-                            &mut last_periodic_rescan,
+                        for path in event.paths {
+                            if tx_for_watcher.try_send(path).is_err() {
+                                let _ = tx_for_watcher.try_send(root_for_overflow.clone());
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[file-sync] watcher error; scheduling rescan: {err}");
+                        let _ = tx_for_watcher.try_send(root_for_error.clone());
+                    }
+                },
+                Config::default(),
+            )
+            .map_err(|e| format!("Failed to create file watcher: {e}"))?;
+            watcher
+                .watch(&root, RecursiveMode::Recursive)
+                .map_err(|e| format!("Failed to watch '{}': {e}", root.display()))?;
+            for rel in ["raw/sources", "wiki"] {
+                let path = root.join(rel);
+                if path.exists() {
+                    if let Err(err) = watcher.watch(&path, RecursiveMode::Recursive) {
+                        eprintln!(
+                            "[file-sync] failed to add supplemental watch '{}': {err}",
+                            path.display()
                         );
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        });
 
-        let tx_for_watcher = tx.clone();
-        let root_for_overflow = root.clone();
-        let root_for_error = root.clone();
-        let mut watcher = RecommendedWatcher::new(
-            move |res: notify::Result<Event>| match res {
-                Ok(event) => {
-                    if !is_content_change_event(&event.kind) {
-                        return;
-                    }
-                    for path in event.paths {
-                        if tx_for_watcher.try_send(path).is_err() {
-                            let _ = tx_for_watcher.try_send(root_for_overflow.clone());
-                            break;
-                        }
-                    }
+            {
+                let mut inner = state_inner.lock().map_err(|_| "file sync state poisoned")?;
+                if !keep_other_watchers {
+                    inner.watchers.clear();
                 }
-                Err(err) => {
-                    eprintln!("[file-sync] watcher error; scheduling rescan: {err}");
-                    let _ = tx_for_watcher.try_send(root_for_error.clone());
-                }
-            },
-            Config::default(),
-        )
-        .map_err(|e| format!("Failed to create file watcher: {e}"))?;
-        watcher
-            .watch(&root, RecursiveMode::Recursive)
-            .map_err(|e| format!("Failed to watch '{}': {e}", root.display()))?;
-        for rel in ["raw/sources", "wiki"] {
-            let path = root.join(rel);
-            if path.exists() {
-                if let Err(err) = watcher.watch(&path, RecursiveMode::Recursive) {
-                    eprintln!(
-                        "[file-sync] failed to add supplemental watch '{}': {err}",
-                        path.display()
-                    );
-                }
+                inner.watchers.insert(
+                    project_id.clone(),
+                    ProjectWatcherEntry {
+                        _watcher: watcher,
+                        _project_path: root.clone(),
+                        generation: watcher_generation,
+                    },
+                );
             }
-        }
 
-        {
-            let mut inner = state.inner.lock().map_err(|_| "file sync state poisoned")?;
-            if !keep_other_watchers {
-                inner.watchers.clear();
-            }
-            inner.watchers.insert(
-                project_id.clone(),
-                ProjectWatcherEntry {
-                    _watcher: watcher,
-                    _project_path: root.clone(),
-                    generation: watcher_generation,
-                },
-            );
-        }
-
-        let queue = with_queue_lock(&root, || read_queue(&root))?;
-        emit_queue(&app, &project_id, &queue);
-        Ok(FileChangeRescanResult {
-            queue,
-            changed_tasks,
+            let queue = with_queue_lock(&root, || read_queue(&root))?;
+            emit_queue(&app, &project_id, &queue);
+            Ok(FileChangeRescanResult {
+                queue,
+                changed_tasks,
+            })
         })
     })
+    .await
+    .map_err(|e| format!("start_project_file_watcher worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -381,8 +386,7 @@ pub fn stop_project_file_watcher(
     })
 }
 
-#[tauri::command]
-pub fn rescan_project_files(
+pub(crate) fn rescan_project_files_sync(
     app: AppHandle,
     project_id: String,
     project_path: String,
@@ -406,6 +410,27 @@ pub fn rescan_project_files(
             changed_tasks,
         })
     })
+}
+
+#[tauri::command]
+pub async fn rescan_project_files(
+    app: AppHandle,
+    project_id: String,
+    project_path: String,
+    source_watch_config: Option<SourceWatchConfig>,
+    watch_roots_only: Option<bool>,
+) -> Result<FileChangeRescanResult, String> {
+    tokio::task::spawn_blocking(move || {
+        rescan_project_files_sync(
+            app,
+            project_id,
+            project_path,
+            source_watch_config,
+            watch_roots_only,
+        )
+    })
+    .await
+    .map_err(|e| format!("rescan_project_files worker failed: {e}"))?
 }
 
 #[tauri::command]

@@ -37,7 +37,8 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let pendingRefreshPaths = new Set<string>()
 let pendingChangeTasks = new Map<string, FileChangeTask>()
 let activeSourceWatchConfig = normalizeSourceWatchConfig()
-let handledChangeTaskKeys = new Set<string>()
+let activeWatchedProject: WikiProject | null = null
+const handledChangeTaskKeysByProject = new Map<string, Set<string>>()
 let allProjectsTimer: ReturnType<typeof setInterval> | null = null
 let allProjectsRunId = 0
 let allProjectsScanning = false
@@ -45,6 +46,46 @@ let allProjectsActiveProject: WikiProject | null = null
 let allProjectsUnlistenChanged: UnlistenFn | null = null
 const backgroundWatchedProjects = new Map<string, { project: WikiProject; config: SourceWatchConfig }>()
 const ALL_PROJECTS_SCAN_INTERVAL_MS = 60_000
+
+function getProjectHandledKeys(projectId: string): Set<string> {
+  let set = handledChangeTaskKeysByProject.get(projectId)
+  if (!set) {
+    set = new Set<string>()
+    handledChangeTaskKeysByProject.set(projectId, set)
+  }
+  return set
+}
+
+function hasHandledTaskKey(projectId: string, key: string): boolean {
+  return handledChangeTaskKeysByProject.get(projectId)?.has(key) ?? false
+}
+
+function addHandledTaskKeys(projectId: string, tasks: readonly FileChangeTask[]): void {
+  if (tasks.length === 0) return
+  const set = getProjectHandledKeys(projectId)
+  for (const task of tasks) {
+    set.add(changeTaskKey(task))
+  }
+  if (set.size > 2048) {
+    handledChangeTaskKeysByProject.set(projectId, new Set([...set].slice(-1024)))
+  }
+}
+
+function removeHandledTaskKeys(projectId: string, tasks: readonly FileChangeTask[]): void {
+  const set = handledChangeTaskKeysByProject.get(projectId)
+  if (!set || tasks.length === 0) return
+  for (const task of tasks) {
+    set.delete(changeTaskKey(task))
+  }
+}
+
+function clearHandledTaskKeys(projectId?: string): void {
+  if (projectId) {
+    handledChangeTaskKeysByProject.delete(projectId)
+  } else {
+    handledChangeTaskKeysByProject.clear()
+  }
+}
 
 function isTauriFileSyncRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
@@ -54,8 +95,10 @@ export async function startProjectFileSync(
   project: WikiProject,
   sourceWatchConfig?: SourceWatchConfig,
 ): Promise<void> {
-  await stopProjectFileSync()
+  await stopProjectFileSync({ nextActiveProjectId: project.id })
   const seq = ++startSeq
+  backgroundWatchedProjects.delete(project.id)
+  activeWatchedProject = project
   activeSourceWatchConfig = normalizeSourceWatchConfig(sourceWatchConfig)
   useFileSyncStore.getState().setRunning(true)
   useFileSyncStore.getState().setLastError(null)
@@ -72,7 +115,9 @@ export async function startProjectFileSync(
   })
 
   try {
-    const keepOtherWatchers = Boolean(allProjectsActiveProject) && isTauriFileSyncRuntime()
+    const keepOtherWatchers =
+      Boolean(allProjectsActiveProject || backgroundWatchedProjects.size > 0) &&
+      isTauriFileSyncRuntime()
     const result = keepOtherWatchers
       ? await startProjectFileWatcher(
           project.id,
@@ -90,7 +135,7 @@ export async function startProjectFileSync(
       ...result.changedTasks,
       ...pendingChangeTasks.values(),
     ].filter((task) => task.projectId === project.id))
-      .filter((task) => !handledChangeTaskKeys.has(changeTaskKey(task)))
+      .filter((task) => !hasHandledTaskKey(project.id, changeTaskKey(task)))
     pendingRefreshPaths.clear()
     pendingChangeTasks.clear()
     if (refreshTimer) {
@@ -103,6 +148,9 @@ export async function startProjectFileSync(
       await processFileChangeBatch(project, paths, startupChangedTasks)
     }
   } catch (err) {
+    if (activeWatchedProject?.id === project.id) {
+      activeWatchedProject = null
+    }
     unlistenQueue?.()
     unlistenChanged?.()
     unlistenQueue = null
@@ -116,7 +164,10 @@ export async function startProjectFileSync(
   }
 }
 
-export async function stopProjectFileSync(options?: { stopActiveWatcher?: boolean }): Promise<void> {
+export async function stopProjectFileSync(options?: {
+  stopActiveWatcher?: boolean
+  nextActiveProjectId?: string
+}): Promise<void> {
   startSeq++
   unlistenQueue?.()
   unlistenChanged?.()
@@ -128,28 +179,41 @@ export async function stopProjectFileSync(options?: { stopActiveWatcher?: boolea
   }
   pendingRefreshPaths.clear()
   pendingChangeTasks.clear()
-  handledChangeTaskKeys.clear()
   useFileSyncStore.getState().clear()
+  const prevProject = activeWatchedProject ?? useWikiStore.getState().project
+  const prevId = prevProject?.id
+  activeWatchedProject = null
   try {
-    const activeProject = useWikiStore.getState().project
-    const activeId = activeProject?.id
-    if (options?.stopActiveWatcher && activeId) {
-      backgroundWatchedProjects.delete(activeId)
-      await stopProjectFileWatcher(activeId)
-    } else if (allProjectsActiveProject && isTauriFileSyncRuntime() && activeId) {
-      // Keep the watcher alive only if this project is actually watch-enabled,
+    if (options?.stopActiveWatcher && prevId) {
+      backgroundWatchedProjects.delete(prevId)
+      clearHandledTaskKeys(prevId)
+      await stopProjectFileWatcher(prevId)
+    } else if (options?.nextActiveProjectId && prevId && options.nextActiveProjectId === prevId) {
+      // Reconfiguring/restarting the same active project: keep its watcher
+      // in place until startProjectFileWatcher replaces it atomically, and
+      // never demote it into backgroundWatchedProjects.
+      backgroundWatchedProjects.delete(prevId)
+    } else if (allProjectsActiveProject && isTauriFileSyncRuntime() && prevId) {
+      // Switching away from prevProject while multi-project sync is active:
+      // keep the watcher alive only if this previous project is watch-enabled,
       // and register it in backgroundWatchedProjects so stopAllProjectFileSync
       // can deterministically tear it down later (zero watcher leaks).
-      if (activeSourceWatchConfig.enabled && activeProject) {
-        backgroundWatchedProjects.set(activeId, {
-          project: activeProject,
+      if (activeSourceWatchConfig.enabled && prevProject) {
+        backgroundWatchedProjects.set(prevId, {
+          project: prevProject,
           config: activeSourceWatchConfig,
         })
       } else {
-        backgroundWatchedProjects.delete(activeId)
-        await stopProjectFileWatcher(activeId)
+        backgroundWatchedProjects.delete(prevId)
+        clearHandledTaskKeys(prevId)
+        await stopProjectFileWatcher(prevId)
       }
     } else {
+      if (prevId) {
+        clearHandledTaskKeys(prevId)
+      } else {
+        clearHandledTaskKeys()
+      }
       await stopProjectFileWatcher()
     }
   } catch {
@@ -159,7 +223,8 @@ export async function stopProjectFileSync(options?: { stopActiveWatcher?: boolea
 }
 
 export function startAllProjectFileSync(activeProject: WikiProject): void {
-  stopAllProjectFileSync()
+  stopAllProjectFileSync({ keepActiveProjectId: activeProject.id })
+  backgroundWatchedProjects.delete(activeProject.id)
   allProjectsActiveProject = activeProject
   const runId = ++allProjectsRunId
   if (isTauriFileSyncRuntime()) {
@@ -172,7 +237,7 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
       const watched = backgroundWatchedProjects.get(event.payload.projectId)
       if (!watched) return
       const freshTasks = mergeChangeTasks(event.payload.tasks).filter(
-        (task) => !handledChangeTaskKeys.has(changeTaskKey(task)),
+        (task) => !hasHandledTaskKey(event.payload.projectId, changeTaskKey(task)),
       )
       if (freshTasks.length === 0) return
       const paths = [...new Set(freshTasks.map((task) => task.path))]
@@ -193,18 +258,26 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
   }, ALL_PROJECTS_SCAN_INTERVAL_MS)
 }
 
-export function stopAllProjectFileSync(): void {
+export function stopAllProjectFileSync(options?: { keepActiveProjectId?: string }): void {
   allProjectsRunId += 1
   allProjectsActiveProject = null
   allProjectsUnlistenChanged?.()
   allProjectsUnlistenChanged = null
+  const activeKeepId =
+    options?.keepActiveProjectId ?? activeWatchedProject?.id ?? useWikiStore.getState().project?.id
   if (isTauriFileSyncRuntime()) {
     for (const bgProjectId of backgroundWatchedProjects.keys()) {
+      if (activeKeepId && bgProjectId === activeKeepId) continue
       void stopProjectFileWatcher(bgProjectId).catch(() => {})
     }
     void import("@/lib/ingest-queue").then((mod) => {
       mod.setBackgroundMultiProjectIngestEnabled?.(false)
     })
+  }
+  for (const bgProjectId of backgroundWatchedProjects.keys()) {
+    if (!activeKeepId || bgProjectId !== activeKeepId) {
+      clearHandledTaskKeys(bgProjectId)
+    }
   }
   backgroundWatchedProjects.clear()
   if (allProjectsTimer) {
@@ -228,26 +301,43 @@ async function scanInactiveProjects(activeProject: WikiProject, runId: number): 
       seenPaths.add(projectPath)
       try {
         const config = normalizeSourceWatchConfig(await loadSourceWatchConfig(project.id))
-        if (!config.enabled) continue
+        if (!config.enabled) {
+          if (backgroundWatchedProjects.delete(project.id)) {
+            clearHandledTaskKeys(project.id)
+            if (isTauriFileSyncRuntime()) {
+              await stopProjectFileWatcher(project.id).catch(() => {})
+            }
+          }
+          continue
+        }
+        let result
         if (isTauriFileSyncRuntime() && !backgroundWatchedProjects.has(project.id)) {
           backgroundWatchedProjects.set(project.id, { project, config })
-          void startProjectFileWatcher(project.id, projectPath, config, true).catch((err) => {
+          try {
+            result = await startProjectFileWatcher(project.id, projectPath, config, true)
+          } catch (err) {
+            backgroundWatchedProjects.delete(project.id)
             console.warn(`[file-sync] failed to attach native watcher for ${project.path}:`, err)
-          })
+            continue
+          }
           void import("@/lib/ingest-queue").then((mod) => {
             void mod.wakeBackgroundProjectQueue?.(project.id, projectPath)
           })
+        } else {
+          if (backgroundWatchedProjects.has(project.id)) {
+            backgroundWatchedProjects.set(project.id, { project, config })
+          }
+          result = await rescanProjectFiles(
+            project.id,
+            projectPath,
+            config,
+            true,
+          )
         }
-        const result = await rescanProjectFiles(
-          project.id,
-          projectPath,
-          config,
-          true,
-        )
         if (runId !== allProjectsRunId) return
         if (result.changedTasks.length > 0) {
           const freshTasks = mergeChangeTasks(result.changedTasks).filter(
-            (task) => !handledChangeTaskKeys.has(changeTaskKey(task)),
+            (task) => !hasHandledTaskKey(project.id, changeTaskKey(task)),
           )
           if (freshTasks.length > 0) {
             const paths = [...new Set(freshTasks.map((task) => task.path))]
@@ -303,7 +393,7 @@ function scheduleRefreshAfterFileChanges(tasks: FileChangeTask[]): void {
       return
     }
     const tasks = mergeChangeTasks([...pendingChangeTasks.values()])
-      .filter((task) => !handledChangeTaskKeys.has(changeTaskKey(task)))
+      .filter((task) => !hasHandledTaskKey(project.id, changeTaskKey(task)))
     const paths = tasks.length > 0
       ? [...new Set(tasks.map((task) => task.path))]
       : [...pendingRefreshPaths]
@@ -337,16 +427,19 @@ function enqueueBackgroundFileChangeBatch(
   config: SourceWatchConfig,
 ): Promise<void> {
   // Mark task keys synchronously before queueing so concurrent watcher events
-  // and 60s rescans cannot submit the same change batch twice.
-  const freshTasks = tasks.filter((task) => !handledChangeTaskKeys.has(changeTaskKey(task)))
+  // and 60s rescans cannot submit the same change batch twice. Roll back on
+  // failure so subsequent rescans can retry cleanly.
+  const freshTasks = tasks.filter((task) => !hasHandledTaskKey(project.id, changeTaskKey(task)))
   if (freshTasks.length === 0) return Promise.resolve()
-  for (const task of freshTasks) {
-    handledChangeTaskKeys.add(changeTaskKey(task))
-  }
+  addHandledTaskKeys(project.id, freshTasks)
   const prev = backgroundBatchChains.get(project.id) ?? Promise.resolve()
   const next = prev
     .catch(() => {})
     .then(() => processFileChangeBatch(project, paths, freshTasks, config, false))
+    .catch((err) => {
+      removeHandledTaskKeys(project.id, freshTasks)
+      console.warn(`[file-sync] background batch failed for ${project.path}; will retry:`, err)
+    })
     .finally(() => {
       if (backgroundBatchChains.get(project.id) === next) {
         backgroundBatchChains.delete(project.id)
@@ -363,12 +456,7 @@ async function processFileChangeBatch(
   sourceWatchConfig: SourceWatchConfig = activeSourceWatchConfig,
   refreshActiveProject = true,
 ): Promise<void> {
-  for (const task of tasks) {
-    handledChangeTaskKeys.add(changeTaskKey(task))
-  }
-  if (handledChangeTaskKeys.size > 4096) {
-    handledChangeTaskKeys = new Set([...handledChangeTaskKeys].slice(-2048))
-  }
+  addHandledTaskKeys(project.id, tasks)
   if (!refreshActiveProject) {
     const deletedSources = tasks
       .filter((task) => task.kind === "deleted" && isRawSourcePathForCascade(task.path))
@@ -443,10 +531,24 @@ async function refreshAfterFileChanges(project: WikiProject, relativePaths: stri
 
   try {
     const content = await readFile(selected)
-    useWikiStore.getState().setFileContent(content)
+    const latest = useWikiStore.getState()
+    if (
+      latest.project?.id !== project.id ||
+      normalizePath(latest.selectedFile ?? "") !== selected
+    ) {
+      return
+    }
+    latest.setFileContent(content)
   } catch {
-    useWikiStore.getState().setSelectedFile(null)
-    useWikiStore.getState().setFileContent("")
+    const latest = useWikiStore.getState()
+    if (
+      latest.project?.id !== project.id ||
+      normalizePath(latest.selectedFile ?? "") !== selected
+    ) {
+      return
+    }
+    latest.setSelectedFile(null)
+    latest.setFileContent("")
   }
 }
 
@@ -487,6 +589,7 @@ async function enqueueRawSourceChanges(
   } catch (err) {
     console.error("[file-sync] failed to enqueue raw source ingest:", err)
     if (!activeProject) {
+      removeHandledTaskKeys(project.id, tasks)
       try {
         await invalidateProjectFileSnapshotPaths(project.path, paths)
       } catch (invalidateErr) {

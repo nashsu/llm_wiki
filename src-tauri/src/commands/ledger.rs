@@ -8,11 +8,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 const LEDGER_DB_REL: &str = ".llm-wiki/ledger.db";
 const LEGACY_CACHE_REL: &str = ".llm-wiki/ingest-cache.json";
+const LARGE_LEDGER_MIRROR_THRESHOLD: i64 = 5_000;
+const LARGE_LEDGER_MIRROR_INTERVAL_MS: i64 = 30_000;
 
 static PROJECT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static LAST_MIRROR_MS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +95,11 @@ fn open_ledger_db(project_path: &str) -> Result<Connection, String> {
              updated_at INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_ingest_records_binary_sha256
-             ON ingest_records(binary_sha256);",
+             ON ingest_records(binary_sha256);
+         CREATE TABLE IF NOT EXISTS ledger_meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );",
     )
     .map_err(|e| format!("Failed to initialize ledger schema: {e}"))?;
 
@@ -100,15 +108,35 @@ fn open_ledger_db(project_path: &str) -> Result<Connection, String> {
 }
 
 fn maybe_import_legacy_json(conn: &Connection, project_path: &str) -> Result<(), String> {
+    let already_imported: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ledger_meta WHERE key = 'legacy_json_imported'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to read ledger_meta: {e}"))?;
+    if already_imported.is_some() {
+        return Ok(());
+    }
+
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM ingest_records", [], |row| row.get(0))
         .map_err(|e| format!("Failed to count ledger records: {e}"))?;
     if count > 0 {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('legacy_json_imported', 'existing')",
+            [],
+        );
         return Ok(());
     }
 
     let legacy_path = legacy_cache_path(project_path);
     if !legacy_path.is_file() {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('legacy_json_imported', 'absent')",
+            [],
+        );
         return Ok(());
     }
     let raw = match fs::read_to_string(&legacy_path) {
@@ -117,12 +145,23 @@ fn maybe_import_legacy_json(conn: &Connection, project_path: &str) -> Result<(),
     };
     let parsed: LegacyCacheData = match serde_json::from_str(&raw) {
         Ok(data) => data,
-        Err(_) => return Ok(()),
+        Err(_) => {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('legacy_json_imported', 'invalid')",
+                [],
+            );
+            return Ok(());
+        }
     };
     if parsed.entries.is_empty() {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('legacy_json_imported', '0')",
+            [],
+        );
         return Ok(());
     }
 
+    let imported_count = parsed.entries.len();
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to start legacy ledger import tx: {e}"))?;
@@ -146,12 +185,33 @@ fn maybe_import_legacy_json(conn: &Connection, project_path: &str) -> Result<(),
             let _ = stmt.execute(params![identity, entry.hash, files_json, ts]);
         }
     }
+    tx.execute(
+        "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('legacy_json_imported', ?1)",
+        params![imported_count.to_string()],
+    )
+    .map_err(|e| format!("Failed to mark legacy ledger import: {e}"))?;
     tx.commit()
         .map_err(|e| format!("Failed to commit legacy ledger import: {e}"))?;
     Ok(())
 }
 
 fn mirror_legacy_json(conn: &Connection, project_path: &str) {
+    let record_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ingest_records", [], |r| r.get(0))
+        .unwrap_or(0);
+    if record_count > LARGE_LEDGER_MIRROR_THRESHOLD {
+        let key = normalize_path_key(project_path);
+        let now = now_ms();
+        let map = LAST_MIRROR_MS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = map.lock() {
+            if let Some(&prev) = guard.get(&key) {
+                if now.saturating_sub(prev) < LARGE_LEDGER_MIRROR_INTERVAL_MS {
+                    return;
+                }
+            }
+            guard.insert(key, now);
+        }
+    }
     let mut stmt = match conn.prepare(
         "SELECT source_identity, content_sha256, updated_at, files_written_json
          FROM ingest_records ORDER BY source_identity ASC",
@@ -190,7 +250,7 @@ fn mirror_legacy_json(conn: &Connection, project_path: &str) {
         Err(_) => return,
     };
     let target = legacy_cache_path(project_path);
-    let tmp = target.with_extension(format!("json.tmp.{}.{}", std::process::id(), now_ms()));
+    let tmp = target.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
     if fs::write(&tmp, serialized).is_ok() {
         let _ = fs::rename(&tmp, &target);
     }
@@ -254,8 +314,7 @@ fn all_written_files_exist(project_path: &str, files_written: &[String]) -> bool
     true
 }
 
-#[tauri::command]
-pub fn ledger_list_identities(project_path: String) -> Result<Vec<String>, String> {
+fn ledger_list_identities_sync(project_path: String) -> Result<Vec<String>, String> {
     with_project_lock(&project_path, || {
         let conn = open_ledger_db(&project_path)?;
         let mut stmt = conn
@@ -273,7 +332,13 @@ pub fn ledger_list_identities(project_path: String) -> Result<Vec<String>, Strin
 }
 
 #[tauri::command]
-pub fn ledger_check_source_file(
+pub async fn ledger_list_identities(project_path: String) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || ledger_list_identities_sync(project_path))
+        .await
+        .map_err(|e| format!("ledger_list_identities worker failed: {e}"))?
+}
+
+fn ledger_check_source_file_sync(
     project_path: String,
     source_identity: String,
     source_abs_path: String,
@@ -330,7 +395,19 @@ pub fn ledger_check_source_file(
 }
 
 #[tauri::command]
-pub fn ledger_check_content_hash(
+pub async fn ledger_check_source_file(
+    project_path: String,
+    source_identity: String,
+    source_abs_path: String,
+) -> Result<Option<Vec<String>>, String> {
+    tokio::task::spawn_blocking(move || {
+        ledger_check_source_file_sync(project_path, source_identity, source_abs_path)
+    })
+    .await
+    .map_err(|e| format!("ledger_check_source_file worker failed: {e}"))?
+}
+
+fn ledger_check_content_hash_sync(
     project_path: String,
     source_identity: String,
     content_sha256: String,
@@ -380,7 +457,25 @@ pub fn ledger_check_content_hash(
 }
 
 #[tauri::command]
-pub fn ledger_save_record(
+pub async fn ledger_check_content_hash(
+    project_path: String,
+    source_identity: String,
+    content_sha256: String,
+    source_abs_path: Option<String>,
+) -> Result<Option<Vec<String>>, String> {
+    tokio::task::spawn_blocking(move || {
+        ledger_check_content_hash_sync(
+            project_path,
+            source_identity,
+            content_sha256,
+            source_abs_path,
+        )
+    })
+    .await
+    .map_err(|e| format!("ledger_check_content_hash worker failed: {e}"))?
+}
+
+fn ledger_save_record_sync(
     project_path: String,
     source_identity: String,
     content_sha256: String,
@@ -400,6 +495,9 @@ pub fn ledger_save_record(
             .map_err(|e| format!("Failed to serialize files_written: {e}"))?;
         let ts = now_ms();
 
+        // Only carry forward the previous binary fingerprint when content_sha256
+        // is unchanged. If content_sha256 changed and we could not hash the new
+        // binary file, clear the stale binary metadata to prevent false hits.
         conn.execute(
             "INSERT INTO ingest_records (
                 source_identity, content_sha256, binary_sha256,
@@ -407,9 +505,21 @@ pub fn ledger_save_record(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(source_identity) DO UPDATE SET
                 content_sha256 = excluded.content_sha256,
-                binary_sha256 = COALESCE(excluded.binary_sha256, ingest_records.binary_sha256),
-                source_size = COALESCE(excluded.source_size, ingest_records.source_size),
-                source_mtime_ms = COALESCE(excluded.source_mtime_ms, ingest_records.source_mtime_ms),
+                binary_sha256 = CASE
+                    WHEN excluded.binary_sha256 IS NOT NULL THEN excluded.binary_sha256
+                    WHEN excluded.content_sha256 = ingest_records.content_sha256 THEN ingest_records.binary_sha256
+                    ELSE NULL
+                END,
+                source_size = CASE
+                    WHEN excluded.binary_sha256 IS NOT NULL THEN excluded.source_size
+                    WHEN excluded.content_sha256 = ingest_records.content_sha256 THEN ingest_records.source_size
+                    ELSE NULL
+                END,
+                source_mtime_ms = CASE
+                    WHEN excluded.binary_sha256 IS NOT NULL THEN excluded.source_mtime_ms
+                    WHEN excluded.content_sha256 = ingest_records.content_sha256 THEN ingest_records.source_mtime_ms
+                    ELSE NULL
+                END,
                 files_written_json = excluded.files_written_json,
                 updated_at = excluded.updated_at",
             params![
@@ -430,7 +540,27 @@ pub fn ledger_save_record(
 }
 
 #[tauri::command]
-pub fn ledger_remove_record(project_path: String, source_identity: String) -> Result<(), String> {
+pub async fn ledger_save_record(
+    project_path: String,
+    source_identity: String,
+    content_sha256: String,
+    files_written: Vec<String>,
+    source_abs_path: Option<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        ledger_save_record_sync(
+            project_path,
+            source_identity,
+            content_sha256,
+            files_written,
+            source_abs_path,
+        )
+    })
+    .await
+    .map_err(|e| format!("ledger_save_record worker failed: {e}"))?
+}
+
+fn ledger_remove_record_sync(project_path: String, source_identity: String) -> Result<(), String> {
     with_project_lock(&project_path, || {
         let conn = open_ledger_db(&project_path)?;
         conn.execute(
@@ -444,7 +574,16 @@ pub fn ledger_remove_record(project_path: String, source_identity: String) -> Re
 }
 
 #[tauri::command]
-pub fn ledger_move_record(
+pub async fn ledger_remove_record(
+    project_path: String,
+    source_identity: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || ledger_remove_record_sync(project_path, source_identity))
+        .await
+        .map_err(|e| format!("ledger_remove_record worker failed: {e}"))?
+}
+
+fn ledger_move_record_sync(
     project_path: String,
     old_source_identity: String,
     new_source_identity: String,
@@ -510,6 +649,25 @@ pub fn ledger_move_record(
     })
 }
 
+#[tauri::command]
+pub async fn ledger_move_record(
+    project_path: String,
+    old_source_identity: String,
+    new_source_identity: String,
+    moved_files: HashMap<String, String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        ledger_move_record_sync(
+            project_path,
+            old_source_identity,
+            new_source_identity,
+            moved_files,
+        )
+    })
+    .await
+    .map_err(|e| format!("ledger_move_record worker failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,12 +700,12 @@ mod tests {
         )
         .unwrap();
 
-        let ids = ledger_list_identities(pp.clone()).unwrap();
+        let ids = ledger_list_identities_sync(pp.clone()).unwrap();
         assert_eq!(ids, vec!["spec.pdf".to_string()]);
 
         // Content hash hit backfills binary fingerprint
         let source_abs = dir.join("raw/sources/spec.pdf").to_string_lossy().to_string();
-        let hit = ledger_check_content_hash(
+        let hit = ledger_check_content_hash_sync(
             pp.clone(),
             "spec.pdf".into(),
             "abc123".into(),
@@ -557,7 +715,8 @@ mod tests {
         assert_eq!(hit, Some(vec!["wiki/sources/spec.md".to_string()]));
 
         // Subsequent binary check hits directly without needing text extraction
-        let fast_hit = ledger_check_source_file(pp.clone(), "spec.pdf".into(), source_abs).unwrap();
+        let fast_hit =
+            ledger_check_source_file_sync(pp.clone(), "spec.pdf".into(), source_abs).unwrap();
         assert_eq!(fast_hit, Some(vec!["wiki/sources/spec.md".to_string()]));
 
         let _ = fs::remove_dir_all(&dir);
@@ -573,7 +732,7 @@ mod tests {
         fs::write(&wiki_path, "# Chip v1").unwrap();
 
         let source_abs = source_path.to_string_lossy().to_string();
-        ledger_save_record(
+        ledger_save_record_sync(
             pp.clone(),
             "chip.pdf".into(),
             "text-hash-1".into(),
@@ -583,25 +742,25 @@ mod tests {
         .unwrap();
 
         // Hit when unchanged
-        assert!(ledger_check_source_file(pp.clone(), "chip.pdf".into(), source_abs.clone())
+        assert!(ledger_check_source_file_sync(pp.clone(), "chip.pdf".into(), source_abs.clone())
             .unwrap()
             .is_some());
 
         // Miss when output page deleted
         fs::remove_file(&wiki_path).unwrap();
-        assert!(ledger_check_source_file(pp.clone(), "chip.pdf".into(), source_abs.clone())
+        assert!(ledger_check_source_file_sync(pp.clone(), "chip.pdf".into(), source_abs.clone())
             .unwrap()
             .is_none());
 
         // Restoring output page makes it hit again
         fs::write(&wiki_path, "# Chip v1").unwrap();
-        assert!(ledger_check_source_file(pp.clone(), "chip.pdf".into(), source_abs.clone())
+        assert!(ledger_check_source_file_sync(pp.clone(), "chip.pdf".into(), source_abs.clone())
             .unwrap()
             .is_some());
 
         // Miss when source bytes change
         fs::write(&source_path, b"version-2-bytes-updated").unwrap();
-        assert!(ledger_check_source_file(pp.clone(), "chip.pdf".into(), source_abs)
+        assert!(ledger_check_source_file_sync(pp.clone(), "chip.pdf".into(), source_abs)
             .unwrap()
             .is_none());
 
@@ -616,7 +775,7 @@ mod tests {
         for i in 0..16 {
             let pp_clone = pp.clone();
             handles.push(std::thread::spawn(move || {
-                ledger_save_record(
+                ledger_save_record_sync(
                     pp_clone,
                     format!("doc-{i:02}.pdf"),
                     format!("hash-{i:02}"),
@@ -629,7 +788,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let ids = ledger_list_identities(pp).unwrap();
+        let ids = ledger_list_identities_sync(pp).unwrap();
         assert_eq!(ids.len(), 16);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -638,7 +797,7 @@ mod tests {
     fn move_and_remove_update_ledger_atomically() {
         let dir = temp_project_dir("move");
         let pp = dir.to_string_lossy().to_string();
-        ledger_save_record(
+        ledger_save_record_sync(
             pp.clone(),
             "old/spec.pdf".into(),
             "h1".into(),
@@ -652,7 +811,7 @@ mod tests {
             "wiki/sources/old-spec.md".into(),
             "wiki/sources/new-spec.md".into(),
         );
-        ledger_move_record(
+        ledger_move_record_sync(
             pp.clone(),
             "old/spec.pdf".into(),
             "new/spec.pdf".into(),
@@ -660,11 +819,59 @@ mod tests {
         )
         .unwrap();
 
-        let ids = ledger_list_identities(pp.clone()).unwrap();
+        let ids = ledger_list_identities_sync(pp.clone()).unwrap();
         assert_eq!(ids, vec!["new/spec.pdf".to_string()]);
 
-        ledger_remove_record(pp.clone(), "new/spec.pdf".into()).unwrap();
-        assert!(ledger_list_identities(pp).unwrap().is_empty());
+        ledger_remove_record_sync(pp.clone(), "new/spec.pdf".into()).unwrap();
+        assert!(ledger_list_identities_sync(pp).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updating_content_hash_without_binary_clears_stale_fingerprint_and_no_legacy_resurrection() {
+        let dir = temp_project_dir("stale-bin-and-marker");
+        let pp = dir.to_string_lossy().to_string();
+        let source_path = dir.join("raw/sources/spec.pdf");
+        let wiki_path = dir.join("wiki/sources/spec.md");
+        fs::write(&source_path, b"v1-bytes").unwrap();
+        fs::write(&wiki_path, "# Spec").unwrap();
+        let source_abs = source_path.to_string_lossy().to_string();
+
+        ledger_save_record_sync(
+            pp.clone(),
+            "spec.pdf".into(),
+            "content-v1".into(),
+            vec!["wiki/sources/spec.md".into()],
+            Some(source_abs.clone()),
+        )
+        .unwrap();
+        assert!(ledger_check_source_file_sync(pp.clone(), "spec.pdf".into(), source_abs.clone())
+            .unwrap()
+            .is_some());
+
+        // Saving updated content_sha256 with source_abs_path = None must clear
+        // the stale binary fingerprint so old v1 bytes never falsely match v2.
+        ledger_save_record_sync(
+            pp.clone(),
+            "spec.pdf".into(),
+            "content-v2".into(),
+            vec!["wiki/sources/spec.md".into()],
+            None,
+        )
+        .unwrap();
+        assert!(ledger_check_source_file_sync(pp.clone(), "spec.pdf".into(), source_abs)
+            .unwrap()
+            .is_none());
+
+        // Removing the record while a stale legacy json exists must not resurrect it.
+        ledger_remove_record_sync(pp.clone(), "spec.pdf".into()).unwrap();
+        fs::write(
+            dir.join(LEGACY_CACHE_REL),
+            r#"{"entries":{"ghost.pdf":{"hash":"old","timestamp":1,"filesWritten":["wiki/sources/spec.md"]}}}"#,
+        )
+        .unwrap();
+        assert!(ledger_list_identities_sync(pp).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

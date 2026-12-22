@@ -618,6 +618,32 @@ export async function discardInactiveProjectTasksForSources(
       removed = await discardTasksForSources(normalizedSources)
       return
     }
+    const bgBucket = backgroundQueues.get(projectId)
+    if (bgBucket) {
+      const matchTarget = (queuedPath: string): boolean => {
+        const normalizedQueued = normalizePath(queuedPath)
+        return normalizedSources.some(
+          (sourcePath) =>
+            sourcePath === normalizedQueued ||
+            normalizedQueued.endsWith(`/${sourcePath}`),
+        )
+      }
+      const doomed = bgBucket.tasks.filter((t) => matchTarget(t.sourcePath))
+      if (doomed.length > 0) {
+        const doomedIds = new Set(doomed.map((t) => t.id))
+        for (const task of doomed) {
+          bgBucket.activeRuns.get(task.id)?.controller.abort()
+        }
+        bgBucket.tasks = bgBucket.tasks.filter((t) => !doomedIds.has(t.id))
+        removed = doomed.length
+        await saveBackgroundBucket(bgBucket)
+        if (bgBucket.tasks.length === 0 && bgBucket.activeRuns.size === 0) {
+          backgroundQueues.delete(projectId)
+        }
+        notifyBackgroundSummaryListeners()
+      }
+      return
+    }
     const persisted = await loadQueue(pp, projectId)
     if (currentProjectId === projectId) {
       removed = await discardTasksForSources(normalizedSources)
@@ -638,29 +664,6 @@ export async function discardInactiveProjectTasksForSources(
     console.warn("[Ingest Queue] Failed to discard inactive-project tasks:", err)
   })
   await operation
-  const bgBucket = backgroundQueues.get(projectId)
-  if (bgBucket) {
-    const matchTarget = (queuedPath: string): boolean => {
-      const normalizedQueued = normalizePath(queuedPath)
-      return normalizedSources.some(
-        (sourcePath) =>
-          sourcePath === normalizedQueued ||
-          normalizedQueued.endsWith(`/${sourcePath}`),
-      )
-    }
-    const doomed = bgBucket.tasks.filter((t) => matchTarget(t.sourcePath))
-    if (doomed.length > 0) {
-      const doomedIds = new Set(doomed.map((t) => t.id))
-      for (const task of doomed) {
-        bgBucket.activeRuns.get(task.id)?.controller.abort()
-      }
-      bgBucket.tasks = bgBucket.tasks.filter((t) => !doomedIds.has(t.id))
-      if (bgBucket.tasks.length === 0 && bgBucket.activeRuns.size === 0) {
-        backgroundQueues.delete(projectId)
-      }
-      notifyBackgroundSummaryListeners()
-    }
-  }
   return removed
 }
 
@@ -1537,11 +1540,17 @@ async function startBackgroundTask(
     !backgroundMultiProjectEnabled ||
     currentProjectId === bucket.projectId ||
     bucket.paused ||
-    backgroundQueues.get(bucket.projectId) !== bucket
+    backgroundQueues.get(bucket.projectId) !== bucket ||
+    !bucket.tasks.some((t) => t.id === task.id)
   ) {
-    // Only revert when this bucket is still an active background bucket and
-    // was not promoted to foreground while awaiting persistence.
-    if (backgroundQueues.get(bucket.projectId) === bucket && !bucket.activeRuns.has(task.id)) {
+    // Only revert when this bucket is still an active background bucket,
+    // was not promoted to foreground, and the task was not discarded while
+    // awaiting persistence.
+    if (
+      backgroundQueues.get(bucket.projectId) === bucket &&
+      !bucket.activeRuns.has(task.id) &&
+      bucket.tasks.some((t) => t.id === task.id)
+    ) {
       task.status = "pending"
       await saveBackgroundBucket(bucket)
     }

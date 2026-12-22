@@ -65,7 +65,13 @@ fn db_file_path(project_path: &str) -> PathBuf {
 }
 
 fn cache_key(project_path: &str) -> String {
-    project_path.replace('\\', "/")
+    let normalized = project_path.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() && normalized.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn vectorstore_v2_lock(project_path: &str) -> Arc<tokio::sync::RwLock<()>> {
@@ -206,16 +212,14 @@ fn maybe_import_lancedb_export(conn: &Connection, project_path: &str) {
             }
         }
     }
-    if imported > 0 {
-        let _ = tx.execute(
-            "INSERT OR REPLACE INTO vector_meta (key, value) VALUES ('lancedb_jsonl_imported', ?1)",
-            params![imported.to_string()],
+    let _ = tx.execute(
+        "INSERT OR REPLACE INTO vector_meta (key, value) VALUES ('lancedb_jsonl_imported', ?1)",
+        params![imported.to_string()],
+    );
+    if tx.commit().is_ok() && imported > 0 {
+        eprintln!(
+            "[vectorstore] auto-imported {imported} legacy LanceDB chunks for {project_path}"
         );
-        if tx.commit().is_ok() {
-            eprintln!(
-                "[vectorstore] auto-imported {imported} legacy LanceDB chunks for {project_path}"
-            );
-        }
     }
 }
 
@@ -539,6 +543,12 @@ async fn vector_upsert_chunks_inner(
                 dim
             ));
         }
+        if !c.embedding.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "Chunk #{} contains non-finite embedding values (NaN/Inf)",
+                c.chunk_index
+            ));
+        }
     }
 
     let project_path_owned = project_path.to_string();
@@ -641,73 +651,102 @@ pub async fn vector_search_chunks(
         if query_embedding.is_empty() || top_k == 0 {
             return Ok(vec![]);
         }
+        if !query_embedding.iter().all(|v| v.is_finite()) {
+            return Err("Query embedding contains non-finite values (NaN/Inf)".to_string());
+        }
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.read().await;
 
-        let pp_for_load = project_path.clone();
-        let store = tokio::task::spawn_blocking(move || load_v2_cache(&pp_for_load))
-            .await
-            .map_err(|e| format!("Task join error: {e}"))??;
-
-        if store.rows.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let mut scored: Vec<(f32, usize)> = Vec::with_capacity(store.rows.len());
-        let mut first_other_dim = 0usize;
-        for (idx, row) in store.rows.iter().enumerate() {
-            if row.vector.len() != query_embedding.len() {
-                if first_other_dim == 0 {
-                    first_other_dim = row.vector.len();
-                }
-                continue;
-            }
-            let dist = squared_l2_distance(&query_embedding, &row.vector);
-            let score = 1.0 / (1.0 + dist);
-            scored.push((score, idx));
-        }
-
-        if scored.is_empty() && first_other_dim != 0 {
-            return Err(format!(
-                "Query embedding dim {} does not match index dim {}",
-                query_embedding.len(),
-                first_other_dim
-            ));
-        }
-
-        scored.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| store.rows[a.1].chunk_id.cmp(&store.rows[b.1].chunk_id))
-        });
-        scored.truncate(top_k);
-
-        let top_meta: Vec<(String, String, u32, f32)> = scored
-            .into_iter()
-            .map(|(score, idx)| {
-                let row = &store.rows[idx];
-                (row.chunk_id.clone(), row.page_id.clone(), row.chunk_index, score)
-            })
-            .collect();
-
-        // Hydrate chunk_text and heading_path for Top-K rows only from SQLite so
-        // 100k-doc vaults do not keep gigabytes of raw chunk prose resident in RAM.
         let out = tokio::task::spawn_blocking(move || -> Result<Vec<ChunkSearchResult>, String> {
+            let store = load_v2_cache(&project_path)?;
+            if store.rows.is_empty() {
+                return Ok(vec![]);
+            }
+
+            // Maintain a bounded min-heap of size `top_k` (worst of the top_k sits on top)
+            // so 100k+ chunk scans stay O(N log K) with O(K) temporary memory.
+            #[derive(Eq, PartialEq)]
+            struct TopCandidate {
+                score_bits: u32,
+                idx: usize,
+                chunk_id: String,
+            }
+            impl Ord for TopCandidate {
+                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                    // Reverse score order so the *smallest* score sits at the top of BinaryHeap.
+                    // On score ties, larger chunk_id is worse and should be evicted first.
+                    let a = f32::from_bits(self.score_bits);
+                    let b = f32::from_bits(other.score_bits);
+                    b.total_cmp(&a).then_with(|| self.chunk_id.cmp(&other.chunk_id))
+                }
+            }
+            impl PartialOrd for TopCandidate {
+                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+
+            let mut heap = std::collections::BinaryHeap::<TopCandidate>::with_capacity(top_k + 1);
+            let mut matched_any_dim = false;
+            let mut first_other_dim = 0usize;
+            for (idx, row) in store.rows.iter().enumerate() {
+                if row.vector.len() != query_embedding.len() {
+                    if first_other_dim == 0 {
+                        first_other_dim = row.vector.len();
+                    }
+                    continue;
+                }
+                matched_any_dim = true;
+                let dist = squared_l2_distance(&query_embedding, &row.vector);
+                let score = 1.0 / (1.0 + dist);
+                if !score.is_finite() {
+                    continue;
+                }
+                heap.push(TopCandidate {
+                    score_bits: score.to_bits(),
+                    idx,
+                    chunk_id: row.chunk_id.clone(),
+                });
+                if heap.len() > top_k {
+                    heap.pop();
+                }
+            }
+
+            if !matched_any_dim && first_other_dim != 0 {
+                return Err(format!(
+                    "Query embedding dim {} does not match index dim {}",
+                    query_embedding.len(),
+                    first_other_dim
+                ));
+            }
+
+            let mut top_items: Vec<(f32, usize)> = heap
+                .into_iter()
+                .map(|c| (f32::from_bits(c.score_bits), c.idx))
+                .collect();
+            top_items.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| store.rows[a.1].chunk_id.cmp(&store.rows[b.1].chunk_id))
+            });
+
+            // Hydrate chunk_text and heading_path for Top-K rows only from SQLite so
+            // 100k-doc vaults do not keep gigabytes of raw chunk prose resident in RAM.
             let conn = open_db(&project_path)?;
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT chunk_text, heading_path FROM wiki_chunks_v2 WHERE chunk_id = ?1",
                 )
                 .map_err(|e| format!("Hydrate prepare error: {e}"))?;
-            let mut results = Vec::with_capacity(top_meta.len());
-            for (chunk_id, page_id, chunk_index, score) in top_meta {
+            let mut results = Vec::with_capacity(top_items.len());
+            for (score, idx) in top_items {
+                let row = &store.rows[idx];
                 let (chunk_text, heading_path): (String, String) = stmt
-                    .query_row(params![&chunk_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_row(params![&row.chunk_id], |r| Ok((r.get(0)?, r.get(1)?)))
                     .unwrap_or_default();
                 results.push(ChunkSearchResult {
-                    chunk_id,
-                    page_id,
-                    chunk_index,
+                    chunk_id: row.chunk_id.clone(),
+                    page_id: row.page_id.clone(),
+                    chunk_index: row.chunk_index,
                     chunk_text,
                     heading_path,
                     score,
@@ -1291,5 +1330,34 @@ mod tests_v2 {
             .unwrap();
         vector_clear_chunks(pp.clone()).await.unwrap();
         assert_eq!(vector_count_chunks(pp).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn v2_rejects_non_finite_embeddings_and_marks_empty_jsonl_imported() {
+        let p = tmp_project();
+        let pp = p.to_string_lossy().to_string();
+        fs::create_dir_all(p.join(".llm-wiki")).unwrap();
+        fs::write(p.join(".llm-wiki").join("lancedb_export.jsonl"), "\nnot-json\n").unwrap();
+
+        assert_eq!(vector_count_chunks(pp.clone()).await.unwrap(), 0);
+        let conn = open_db(&pp).unwrap();
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT value FROM vector_meta WHERE key = 'lancedb_jsonl_imported'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(marker.as_deref(), Some("0"));
+
+        let mut bad = make_chunks("nan-page", 1, 4);
+        bad[0].embedding[1] = f32::NAN;
+        assert!(vector_upsert_chunks(pp.clone(), "nan-page".into(), bad)
+            .await
+            .is_err());
+        assert!(vector_search_chunks(pp, vec![0.1, f32::INFINITY, 0.2, 0.3], 3)
+            .await
+            .is_err());
     }
 }

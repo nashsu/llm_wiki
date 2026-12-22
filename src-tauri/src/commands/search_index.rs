@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -12,6 +12,7 @@ use tantivy::schema::{
 };
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{doc, Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
+use uuid::Uuid;
 use walkdir::WalkDir;
 
 use super::search::{extract_graph_links, extract_title, normalize_graph_alias};
@@ -85,6 +86,7 @@ struct ProjectIndexState {
     path_text_field: Field,
     body_field: Field,
     pages: BTreeMap<String, IndexedPageMeta>,
+    unreadable_files: HashMap<String, (u128, u64)>,
     cached_maps: Arc<CachedPageMaps>,
     meta_file: Option<PathBuf>,
     last_synced: Option<Instant>,
@@ -173,7 +175,10 @@ fn extract_hybrid_query_terms(text: &str) -> Vec<String> {
                 out.push(lower.clone());
                 if lower.contains(['-', '_', '/', '.']) {
                     for part in lower.split(['-', '_', '/', '.']) {
-                        if !part.is_empty() && part != lower {
+                        if !part.is_empty()
+                            && part != lower
+                            && !(part.len() == 1 && part.is_ascii())
+                        {
                             out.push(part.to_string());
                         }
                     }
@@ -258,7 +263,10 @@ fn extract_hybrid_terms(text: &str) -> Vec<(String, usize, usize)> {
                 // `lm2596-5.0` and `lm2596` match accurately.
                 if lower.contains(['-', '_', '/', '.']) {
                     for part in lower.split(['-', '_', '/', '.']) {
-                        if !part.is_empty() && part != lower {
+                        if !part.is_empty()
+                            && part != lower
+                            && !(part.len() == 1 && part.is_ascii())
+                        {
                             out.push((part.to_string(), byte_start, byte_end));
                         }
                     }
@@ -564,10 +572,18 @@ fn save_persisted_meta(meta_file: &Path, pages: &BTreeMap<String, IndexedPageMet
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return;
     };
-    let tmp = meta_file.with_extension("json.tmp");
+    let tmp = meta_file.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
     if fs::write(&tmp, bytes).is_ok() {
         let _ = fs::rename(&tmp, meta_file);
     }
+}
+
+fn is_safe_relative_page_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    if rel.is_empty() || p.is_absolute() {
+        return false;
+    }
+    p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn load_persisted_meta(
@@ -581,11 +597,15 @@ fn load_persisted_meta(
     }
     // Always re-bind abs_path to the current project root so moving/renaming a
     // vault directory or syncing .llm-wiki across machines never leaves stale
-    // absolute paths in memory.
+    // absolute paths in memory. Reject unsafe absolute or `..` paths.
     let base = Path::new(project_path);
-    for meta in parsed.pages.values_mut() {
+    parsed.pages.retain(|_, meta| {
+        if !is_safe_relative_page_path(&meta.path) {
+            return false;
+        }
         meta.abs_path = base.join(&meta.path);
-    }
+        true
+    });
     Some(parsed.pages)
 }
 
@@ -657,6 +677,7 @@ fn open_or_create_project_state(project_path: &str) -> Result<ProjectIndexState,
         path_text_field,
         body_field,
         pages,
+        unreadable_files: HashMap::new(),
         cached_maps,
         meta_file,
         last_synced: None,
@@ -720,12 +741,18 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
                     p.mtime_nanos == mtime_nanos
                         && p.size == size
                         && p.abs_path == entry.path()
-                });
+                })
+                || (!state.pages.contains_key(&norm)
+                    && state.unreadable_files.get(&norm) == Some(&(mtime_nanos, size)));
             if !unchanged {
                 changed.push((norm, entry.path().to_path_buf(), mtime_nanos, size));
             }
         }
     }
+
+    state
+        .unreadable_files
+        .retain(|k, _| seen_paths.contains(k));
 
     let removed: Vec<String> = state
         .pages
@@ -744,6 +771,7 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         .writer::<TantivyDocument>(15_000_000)
         .map_err(|e| format!("Failed to acquire search writer: {e}"))?;
 
+    let mut did_mutate = !removed.is_empty();
     for norm in &removed {
         writer.delete_term(Term::from_field_text(state.path_field, norm));
         state.pages.remove(norm);
@@ -751,10 +779,17 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
 
     for (norm, abs_path, mtime_nanos, size) in changed {
         let Ok(content) = fs::read_to_string(&abs_path) else {
-            writer.delete_term(Term::from_field_text(state.path_field, &norm));
-            state.pages.remove(&norm);
+            state
+                .unreadable_files
+                .insert(norm.clone(), (mtime_nanos, size));
+            if state.pages.remove(&norm).is_some() {
+                writer.delete_term(Term::from_field_text(state.path_field, &norm));
+                did_mutate = true;
+            }
             continue;
         };
+        state.unreadable_files.remove(&norm);
+        did_mutate = true;
         let file_name = abs_path
             .file_name()
             .and_then(|v| v.to_str())
@@ -798,19 +833,28 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         );
     }
 
-    writer
-        .commit()
-        .map_err(|e| format!("Failed to commit search index: {e}"))?;
-    state
-        .reader
-        .reload()
-        .map_err(|e| format!("Failed to reload search index: {e}"))?;
-    state.cached_maps = rebuild_cached_maps(&state.pages);
-    if let Some(ref meta_file) = state.meta_file {
-        save_persisted_meta(meta_file, &state.pages);
+    if did_mutate {
+        writer
+            .commit()
+            .map_err(|e| format!("Failed to commit search index: {e}"))?;
+        state
+            .reader
+            .reload()
+            .map_err(|e| format!("Failed to reload search index: {e}"))?;
+        state.cached_maps = rebuild_cached_maps(&state.pages);
+        if let Some(ref meta_file) = state.meta_file {
+            save_persisted_meta(meta_file, &state.pages);
+        }
     }
     state.last_synced = Some(Instant::now());
     Ok(())
+}
+
+fn project_index_key(project_path: &str) -> String {
+    let resolved = fs::canonicalize(project_path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| project_path.to_string());
+    normalize_path(&resolved).trim_end_matches('/').to_string()
 }
 
 pub(crate) fn invalidate_project_index_for_path(path: &Path) {
@@ -818,7 +862,14 @@ pub(crate) fn invalidate_project_index_for_path(path: &Path) {
     let Some(registry) = PROJECT_INDEXES.get() else {
         return;
     };
-    let norm_target = normalize_path(&path.to_string_lossy());
+    let norm_raw = normalize_path(&path.to_string_lossy());
+    let norm_canon = fs::canonicalize(path)
+        .ok()
+        .map(|p| normalize_path(&p.to_string_lossy()));
+    let matches_prefix = |target: &str, prefix: &str| {
+        let p = prefix.trim_end_matches('/');
+        target == p || target.starts_with(&format!("{p}/"))
+    };
     let handles: Vec<Arc<Mutex<ProjectIndexState>>> = {
         let Ok(guard) = registry.lock() else {
             return;
@@ -826,8 +877,10 @@ pub(crate) fn invalidate_project_index_for_path(path: &Path) {
         guard
             .iter()
             .filter(|(proj_key, _)| {
-                let prefix = proj_key.trim_end_matches('/');
-                norm_target == prefix || norm_target.starts_with(&format!("{prefix}/"))
+                matches_prefix(&norm_raw, proj_key)
+                    || norm_canon
+                        .as_deref()
+                        .is_some_and(|ct| matches_prefix(ct, proj_key))
             })
             .map(|(_, h)| Arc::clone(h))
             .collect()
@@ -840,7 +893,7 @@ pub(crate) fn invalidate_project_index_for_path(path: &Path) {
 }
 
 fn get_or_init_project_index(project_path: &str) -> Result<Arc<Mutex<ProjectIndexState>>, String> {
-    let key = normalize_path(project_path);
+    let key = project_index_key(project_path);
     let registry = PROJECT_INDEXES.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = registry
@@ -1010,7 +1063,9 @@ pub(crate) fn sync_and_query_candidates(
             .map(String::as_str)
             .filter(|t| t.chars().count() >= 2)
             .collect();
-        let mut extra_matches = 0usize;
+        let remaining_slots = limit.saturating_sub(candidates.len());
+        let mut exact_matches = Vec::new();
+        let mut token_matches = Vec::new();
         for (norm, meta) in &state.pages {
             if candidate_set.contains(norm) {
                 continue;
@@ -1021,19 +1076,23 @@ pub(crate) fn sync_and_query_candidates(
                 .unwrap_or_default()
                 .to_lowercase();
             let title_lower = meta.title.to_lowercase();
-            if stem_lower.contains(&query_lower)
-                || title_lower.contains(&query_lower)
-                || fallback_tokens
+            if stem_lower.contains(&query_lower) || title_lower.contains(&query_lower) {
+                exact_matches.push(norm.clone());
+            } else if token_matches.len() < remaining_slots
+                && fallback_tokens
                     .iter()
                     .any(|t| stem_lower.contains(t) || title_lower.contains(t))
             {
-                extra_matches += 1;
-                if candidates.len() < limit {
-                    candidate_set.insert(norm.clone());
-                    candidates.push(norm.clone());
-                } else {
-                    break;
-                }
+                token_matches.push(norm.clone());
+            }
+        }
+        let extra_matches = exact_matches.len().saturating_add(token_matches.len());
+        for norm in exact_matches.into_iter().chain(token_matches) {
+            if candidates.len() >= limit {
+                break;
+            }
+            if candidate_set.insert(norm.clone()) {
+                candidates.push(norm);
             }
         }
         if total_matched <= tantivy_returned {
@@ -1097,7 +1156,7 @@ mod tests {
         // Evict in-memory handle and reopen from persisted on-disk Tantivy index.
         if let Some(reg) = PROJECT_INDEXES.get() {
             if let Ok(mut guard) = reg.lock() {
-                guard.remove(&normalize_path(&pp));
+                guard.remove(&project_index_key(&pp));
             }
         }
         let snap2 = sync_and_query_candidates(&pp, "ATQ18", &["atq18".into()], 20).unwrap();
@@ -1125,5 +1184,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&moved_root);
+    }
+
+    #[test]
+    fn model_number_splits_skip_single_ascii_noise_and_unreadable_md_is_negatively_cached() {
+        let terms = extract_hybrid_query_terms("SW3518-S LM2596-5.0");
+        assert!(terms.contains(&"sw3518-s".to_string()));
+        assert!(terms.contains(&"sw3518".to_string()));
+        assert!(!terms.contains(&"s".to_string()));
+
+        assert!(!is_safe_relative_page_path("../outside.md"));
+        assert!(!is_safe_relative_page_path("/etc/passwd"));
+        assert!(is_safe_relative_page_path("wiki/concepts/sw3518.md"));
+
+        let root = std::env::temp_dir().join(format!("llm-wiki-unreadable-{}", Uuid::new_v4()));
+        let concepts = root.join("wiki").join("concepts");
+        fs::create_dir_all(&concepts).unwrap();
+        fs::write(concepts.join("good.md"), "# Good Page\nSW3518S").unwrap();
+        fs::write(concepts.join("broken.md"), [0xff_u8, 0xfe, 0xfd]).unwrap();
+
+        let pp = root.to_string_lossy().to_string();
+        let meta_path = tantivy_dir_for_project(&pp).join("meta_v1.json");
+        let snap1 = sync_and_query_candidates(&pp, "SW3518S", &["sw3518s".into()], 10).unwrap();
+        assert_eq!(snap1.candidates.len(), 1);
+        let mtime1 = fs::metadata(&meta_path).unwrap().modified().unwrap();
+
+        // Second sync sees unchanged unreadable file in negative cache and avoids rewriting meta_v1.json.
+        std::thread::sleep(Duration::from_millis(20));
+        let snap2 = sync_and_query_candidates(&pp, "SW3518S", &["sw3518s".into()], 10).unwrap();
+        assert_eq!(snap2.candidates.len(), 1);
+        let mtime2 = fs::metadata(&meta_path).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
+use uuid::Uuid;
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
@@ -432,7 +433,25 @@ fn safe_asset_segment(seg: &str) -> String {
     if cleaned.chars().count() <= 80 {
         return cleaned;
     }
-    cleaned.chars().take(80).collect()
+    let mut hasher = Sha256::new();
+    hasher.update(cleaned.as_bytes());
+    let short_hash = format!("{:x}", hasher.finalize());
+    let suffix_hash = &short_hash[..8];
+
+    // Preserve a reasonable file extension (<= 12 chars) and append a short hash
+    // so long image names never lose their extension or overwrite each other.
+    if let Some((stem, ext)) = cleaned.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 12 {
+            let ext_with_dot_len = 1 + ext.chars().count();
+            let reserve = 1 + suffix_hash.len() + ext_with_dot_len; // '_' + 8 + '.ext'
+            let stem_budget = 80usize.saturating_sub(reserve).max(1);
+            let stem_prefix: String = stem.chars().take(stem_budget).collect();
+            return format!("{stem_prefix}_{suffix_hash}.{ext}");
+        }
+    }
+    let prefix_budget = 80usize.saturating_sub(1 + suffix_hash.len()).max(1);
+    let prefix: String = cleaned.chars().take(prefix_budget).collect();
+    format!("{prefix}_{suffix_hash}")
 }
 
 fn mineru_asset_rel_path(slug: &str, zip_path: &str) -> String {
@@ -1694,10 +1713,6 @@ async fn parse_local_cli(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_CLI_COMMAND);
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -1706,8 +1721,9 @@ async fn parse_local_cli(
     }
 
     let out_dir = std::env::temp_dir().join(format!(
-        "llm-wiki-mineru-cli-{}-{ts}",
-        std::process::id()
+        "llm-wiki-mineru-cli-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
     ));
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Failed to create MinerU CLI temp dir: {e}"))?;
@@ -1924,13 +1940,7 @@ fn write_mineru_cache(cache_path: &Path, response: &MineruParseResponse) {
         }
     }
     if let Ok(serialized) = serde_json::to_string(response) {
-        let tmp = cache_path.with_extension(format!(
-            "json.tmp.{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
+        let tmp = cache_path.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
         if fs::write(&tmp, serialized).is_ok() {
             let _ = fs::rename(&tmp, cache_path);
         }
@@ -1946,14 +1956,23 @@ pub async fn mineru_parse_document(
 ) -> Result<MineruParseResponse, String> {
     let backend = config.backend.as_deref().unwrap_or("cloud");
     let src = PathBuf::from(&source_path);
-    let cache_path = asset_options
-        .as_ref()
-        .and_then(|opts| mineru_cache_path(&config, &src, opts));
-    if let Some(cp) = cache_path.as_deref() {
-        if let Some(hit) = try_read_mineru_cache(cp) {
-            eprintln!("[MinerU] cache hit for '{}'", source_path);
-            return Ok(hit);
-        }
+    let cache_lookup = if let Some(opts) = asset_options.clone() {
+        let cfg_clone = config.clone();
+        let src_clone = src.clone();
+        tokio::task::spawn_blocking(move || {
+            let cp = mineru_cache_path(&cfg_clone, &src_clone, &opts);
+            let hit = cp.as_deref().and_then(try_read_mineru_cache);
+            (cp, hit)
+        })
+        .await
+        .ok()
+    } else {
+        None
+    };
+    let (cache_path, cache_hit) = cache_lookup.unwrap_or((None, None));
+    if let Some(hit) = cache_hit {
+        eprintln!("[MinerU] cache hit for '{}'", source_path);
+        return Ok(hit);
     }
 
     let result = match backend {
@@ -1975,8 +1994,12 @@ pub async fn mineru_parse_document(
         }
     }?;
 
-    if let Some(cp) = cache_path.as_deref() {
-        write_mineru_cache(cp, &result);
+    if let Some(cp) = cache_path {
+        let result_clone = result.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            write_mineru_cache(&cp, &result_clone);
+        })
+        .await;
     }
     Ok(result)
 }
@@ -2283,6 +2306,17 @@ mod tests {
         let safe = mineru_asset_rel_path("../../escape", "images/a.png");
         assert!(!safe.contains(".."));
         assert!(safe.starts_with("media/"));
+
+        // Long filenames (>80 chars) keep their extension and remain collision-free.
+        let long_a = format!("{}_fig_001.webp", "a".repeat(90));
+        let long_b = format!("{}_fig_002.webp", "a".repeat(90));
+        let seg_a = safe_asset_segment(&long_a);
+        let seg_b = safe_asset_segment(&long_b);
+        assert!(seg_a.chars().count() <= 80);
+        assert!(seg_b.chars().count() <= 80);
+        assert!(seg_a.ends_with(".webp"));
+        assert!(seg_b.ends_with(".webp"));
+        assert_ne!(seg_a, seg_b);
 
         let _ = fs::remove_dir_all(&dir);
     }
