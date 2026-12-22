@@ -1672,4 +1672,51 @@ describe("ingest-queue — multi-project background concurrent ingest", () => {
     await waitFor(() => getQueue().length === 0)
     await stopAllBackgroundQueues()
   })
+
+  it("does not deadlock or leak worker slots if switching projects mid-saveBackgroundBucket", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    const diskQueues = new Map<string, string>()
+    let releaseFirstBgSave: () => void = () => {}
+    let interceptedBgSave = false
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      diskQueues.set(path, content)
+      if (!interceptedBgSave && path.startsWith(TEST_PATH_B) && content.includes('"processing"')) {
+        interceptedBgSave = true
+        await new Promise<void>((resolve) => {
+          releaseFirstBgSave = resolve
+        })
+      }
+    })
+    mockReadFile.mockImplementation(async (path: string) => {
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+    mockAutoIngest.mockResolvedValue(["wiki/sources/race-ok.md"])
+
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/race.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => interceptedBgSave)
+
+    // Switch foreground to project B right while startBackgroundTask is awaiting saveBackgroundBucket
+    await pauseQueue()
+    const restorePromise = restoreQueue(TEST_ID_B, TEST_PATH_B)
+    releaseFirstBgSave()
+    await restorePromise
+
+    // Project B's task must complete without deadlocking commitCoordinator or leaking slots
+    await waitFor(() => getQueue().length === 0)
+    expect(mockAutoIngest).toHaveBeenCalledWith(
+      TEST_PATH_B,
+      `${TEST_PATH_B}/raw/sources/race.pdf`,
+      expect.any(Object),
+      expect.any(AbortSignal),
+      "",
+      expect.any(Function),
+      expect.objectContaining({ runCommit: expect.any(Function), projectId: TEST_ID_B }),
+    )
+    expect(getBackgroundQueueSummary().processing).toBe(0)
+    await stopAllBackgroundQueues()
+  })
 })

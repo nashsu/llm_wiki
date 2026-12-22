@@ -745,6 +745,7 @@ fn write_wiki_page_with_activity(
         });
     }
     crate::commands::file_history::record_file_version(&path, "agent", "wiki.write_page");
+    crate::commands::search_index::invalidate_project_index_for_path(&path);
     Ok(WikiWriteOutput {
         reference: AgentReference {
             title: extract_markdown_title(content).unwrap_or_else(|| {

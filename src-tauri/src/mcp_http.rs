@@ -188,6 +188,13 @@ fn jsonrpc_ok(id: Value, result: Value) -> ApiResponse {
     }
 }
 
+fn jsonrpc_accepted_empty() -> ApiResponse {
+    ApiResponse {
+        status: 202,
+        body: Value::Null,
+    }
+}
+
 fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> ApiResponse {
     ApiResponse {
         status: 200,
@@ -244,7 +251,26 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn handle_mcp_info(app: &AppHandle) -> ApiResponse {
+pub fn accepts_sse_stream(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("accept")
+            && value
+                .split(',')
+                .filter_map(|part| part.trim().split(';').next())
+                .any(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
+}
+
+pub fn handle_mcp_info(app: &AppHandle, headers: &[(String, String)]) -> ApiResponse {
+    if accepts_sse_stream(headers) {
+        return ApiResponse {
+            status: 405,
+            body: json!({
+                "ok": false,
+                "error": "Method not allowed: standalone SSE stream is not offered on GET /mcp; use POST /mcp"
+            }),
+        };
+    }
     ApiResponse {
         status: 200,
         body: json!({
@@ -271,10 +297,21 @@ pub fn handle_mcp_rpc(
         Err(e) => return jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")),
     };
 
+    let has_id = parsed.get("id").is_some();
     let id = parsed.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = parsed.get("method").and_then(Value::as_str) else {
+        if !has_id {
+            return jsonrpc_accepted_empty();
+        }
         return jsonrpc_err(id, -32600, "Invalid JSON-RPC request: missing method");
     };
+
+    // Per JSON-RPC 2.0 and MCP 2025-03-26 Streamable HTTP specification,
+    // notifications (messages without an `id` field) MUST NOT receive a
+    // JSON-RPC response payload; return 202 Accepted with an empty body.
+    if !has_id {
+        return jsonrpc_accepted_empty();
+    }
 
     match method {
         "initialize" => jsonrpc_ok(
@@ -502,5 +539,24 @@ mod tests {
         let qs = build_query_string(&[("path", "wiki/芯片 手册.md".to_string())]);
         assert!(qs.starts_with("path=wiki%2F"));
         assert!(qs.contains("%20"));
+    }
+
+    #[test]
+    fn accepts_sse_stream_detects_event_stream_accept_header() {
+        assert!(accepts_sse_stream(&[(
+            "Accept".to_string(),
+            "text/event-stream, application/json".to_string(),
+        )]));
+        assert!(!accepts_sse_stream(&[(
+            "Accept".to_string(),
+            "application/json".to_string(),
+        )]));
+    }
+
+    #[test]
+    fn jsonrpc_notification_response_is_202_empty() {
+        let resp = jsonrpc_accepted_empty();
+        assert_eq!(resp.status, 202);
+        assert!(resp.body.is_null());
     }
 }

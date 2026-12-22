@@ -45,14 +45,11 @@ struct CachedChunkRow {
     chunk_id: String,
     page_id: String,
     chunk_index: u32,
-    chunk_text: String,
-    heading_path: String,
     vector: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedV2Store {
-    dim: usize,
     rows: Vec<CachedChunkRow>,
 }
 
@@ -316,7 +313,6 @@ fn load_v2_cache(project_path: &str) -> Result<Arc<CachedV2Store>, String> {
             .join("lancedb_export.jsonl");
         if !export_path.is_file() {
             return Ok(Arc::new(CachedV2Store {
-                dim: 0,
                 rows: Vec::new(),
             }));
         }
@@ -325,47 +321,38 @@ fn load_v2_cache(project_path: &str) -> Result<Arc<CachedV2Store>, String> {
     let conn = open_db(project_path)?;
     let mut stmt = conn
         .prepare(
-            "SELECT chunk_id, page_id, chunk_index, chunk_text, heading_path, dim, vector
+            "SELECT chunk_id, page_id, chunk_index, vector
              FROM wiki_chunks_v2",
         )
         .map_err(|e| format!("Query error: {e}"))?;
 
     let mut rows = Vec::new();
-    let mut dim = 0usize;
     let iter = stmt
         .query_map([], |row| {
             let chunk_id: String = row.get(0)?;
             let page_id: String = row.get(1)?;
             let chunk_index: u32 = row.get(2)?;
-            let chunk_text: String = row.get(3)?;
-            let heading_path: String = row.get(4)?;
-            let row_dim: i64 = row.get(5)?;
-            let blob: Vec<u8> = row.get(6)?;
-            Ok((chunk_id, page_id, chunk_index, chunk_text, heading_path, row_dim, blob))
+            let blob: Vec<u8> = row.get(3)?;
+            Ok((chunk_id, page_id, chunk_index, blob))
         })
         .map_err(|e| format!("Query map error: {e}"))?;
 
     for item in iter {
-        let (chunk_id, page_id, chunk_index, chunk_text, heading_path, row_dim, blob) =
+        let (chunk_id, page_id, chunk_index, blob) =
             item.map_err(|e| format!("Row decode error: {e}"))?;
         let vector = decode_f32_le(&blob);
         if vector.is_empty() {
             continue;
         }
-        if dim == 0 {
-            dim = row_dim.max(0) as usize;
-        }
         rows.push(CachedChunkRow {
             chunk_id,
             page_id,
             chunk_index,
-            chunk_text,
-            heading_path,
             vector,
         });
     }
 
-    let store = Arc::new(CachedV2Store { dim, rows });
+    let store = Arc::new(CachedV2Store { rows });
     if let Ok(mut guard) = cache.lock() {
         // Cap cached projects to keep memory bounded in multi-project workflows.
         if guard.len() >= 16 && !guard.contains_key(&key) {
@@ -657,29 +644,35 @@ pub async fn vector_search_chunks(
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.read().await;
 
-        let store = tokio::task::spawn_blocking(move || load_v2_cache(&project_path))
+        let pp_for_load = project_path.clone();
+        let store = tokio::task::spawn_blocking(move || load_v2_cache(&pp_for_load))
             .await
             .map_err(|e| format!("Task join error: {e}"))??;
 
         if store.rows.is_empty() {
             return Ok(vec![]);
         }
-        if store.dim != 0 && store.dim != query_embedding.len() {
-            return Err(format!(
-                "Query embedding dim {} does not match index dim {}",
-                query_embedding.len(),
-                store.dim
-            ));
-        }
 
         let mut scored: Vec<(f32, usize)> = Vec::with_capacity(store.rows.len());
+        let mut first_other_dim = 0usize;
         for (idx, row) in store.rows.iter().enumerate() {
             if row.vector.len() != query_embedding.len() {
+                if first_other_dim == 0 {
+                    first_other_dim = row.vector.len();
+                }
                 continue;
             }
             let dist = squared_l2_distance(&query_embedding, &row.vector);
             let score = 1.0 / (1.0 + dist);
             scored.push((score, idx));
+        }
+
+        if scored.is_empty() && first_other_dim != 0 {
+            return Err(format!(
+                "Query embedding dim {} does not match index dim {}",
+                query_embedding.len(),
+                first_other_dim
+            ));
         }
 
         scored.sort_by(|a, b| {
@@ -689,20 +682,41 @@ pub async fn vector_search_chunks(
         });
         scored.truncate(top_k);
 
-        let out = scored
+        let top_meta: Vec<(String, String, u32, f32)> = scored
             .into_iter()
             .map(|(score, idx)| {
                 let row = &store.rows[idx];
-                ChunkSearchResult {
-                    chunk_id: row.chunk_id.clone(),
-                    page_id: row.page_id.clone(),
-                    chunk_index: row.chunk_index,
-                    chunk_text: row.chunk_text.clone(),
-                    heading_path: row.heading_path.clone(),
-                    score,
-                }
+                (row.chunk_id.clone(), row.page_id.clone(), row.chunk_index, score)
             })
             .collect();
+
+        // Hydrate chunk_text and heading_path for Top-K rows only from SQLite so
+        // 100k-doc vaults do not keep gigabytes of raw chunk prose resident in RAM.
+        let out = tokio::task::spawn_blocking(move || -> Result<Vec<ChunkSearchResult>, String> {
+            let conn = open_db(&project_path)?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT chunk_text, heading_path FROM wiki_chunks_v2 WHERE chunk_id = ?1",
+                )
+                .map_err(|e| format!("Hydrate prepare error: {e}"))?;
+            let mut results = Vec::with_capacity(top_meta.len());
+            for (chunk_id, page_id, chunk_index, score) in top_meta {
+                let (chunk_text, heading_path): (String, String) = stmt
+                    .query_row(params![&chunk_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap_or_default();
+                results.push(ChunkSearchResult {
+                    chunk_id,
+                    page_id,
+                    chunk_index,
+                    chunk_text,
+                    heading_path,
+                    score,
+                });
+            }
+            Ok(results)
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))??;
 
         Ok(out)
     })
@@ -779,6 +793,12 @@ pub async fn vector_clear_chunks(project_path: String) -> Result<(), String> {
             let conn = open_db(&project_path)?;
             conn.execute("DELETE FROM wiki_chunks_v2", [])
                 .map_err(|e| format!("Clear chunk table error: {e}"))?;
+            // Record cleared state so a lingering legacy lancedb_export.jsonl
+            // is never silently re-imported on the next open.
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO vector_meta (key, value) VALUES ('lancedb_jsonl_imported', 'cleared')",
+                [],
+            );
             invalidate_v2_cache(&project_path);
             Ok(())
         })
@@ -1223,5 +1243,53 @@ mod tests_v2 {
         let pp = p.to_string_lossy().to_string();
 
         vector_drop_legacy(pp).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_mixed_dimensions_searches_matching_rows_and_hydrates_text() {
+        let p = tmp_project();
+        let pp = p.to_string_lossy().to_string();
+
+        vector_upsert_chunks(pp.clone(), "old-dim-page".into(), make_chunks("old-dim", 1, 8))
+            .await
+            .unwrap();
+        vector_upsert_chunks(pp.clone(), "new-dim-page".into(), make_chunks("new-dim", 2, 16))
+            .await
+            .unwrap();
+
+        let hits = vector_search_chunks(pp.clone(), fake_embedding(0, 16), 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.page_id == "new-dim-page"));
+        assert!(hits[0].chunk_text.contains("new-dim"));
+
+        let mismatch = vector_search_chunks(pp, fake_embedding(0, 32), 5).await;
+        assert!(mismatch.is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_clear_chunks_prevents_legacy_jsonl_reimport() {
+        let p = tmp_project();
+        let pp = p.to_string_lossy().to_string();
+        fs::create_dir_all(p.join(".llm-wiki")).unwrap();
+        let jsonl = serde_json::json!({
+            "page_id": "legacy-page",
+            "chunk_index": 0,
+            "chunk_text": "old export",
+            "heading_path": "H1",
+            "vector": fake_embedding(0, 8),
+        });
+        fs::write(
+            p.join(".llm-wiki").join("lancedb_export.jsonl"),
+            format!("{jsonl}\n"),
+        )
+        .unwrap();
+
+        vector_upsert_chunks(pp.clone(), "live-page".into(), make_chunks("live", 1, 8))
+            .await
+            .unwrap();
+        vector_clear_chunks(pp.clone()).await.unwrap();
+        assert_eq!(vector_count_chunks(pp).await.unwrap(), 0);
     }
 }

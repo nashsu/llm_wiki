@@ -316,24 +316,19 @@ impl LlmClient {
         if include_model {
             body["model"] = Value::String(self.config.model.clone());
         }
-        if self.config.provider == "custom"
-            && self.config.api_mode.as_deref() != Some("anthropic_messages")
-        {
-            for (key, value) in &self.config.extra_request_body {
-                if !matches!(
-                    key.as_str(),
-                    "messages"
-                        | "model"
-                        | "stream"
-                        | "stream_options"
-                        | "__proto__"
-                        | "constructor"
-                        | "prototype"
-                ) {
-                    body[key] = value.clone();
-                }
-            }
-        }
+        apply_extra_request_body(
+            &mut body,
+            &self.config.extra_request_body,
+            &[
+                "messages",
+                "model",
+                "stream",
+                "stream_options",
+                "__proto__",
+                "constructor",
+                "prototype",
+            ],
+        );
         adapt_openai_strict_completion_body(&mut body, &self.config);
         apply_openai_reasoning(&mut body, &self.config);
         body
@@ -423,6 +418,19 @@ impl LlmClient {
         if stream {
             body["stream"] = Value::Bool(true);
         }
+        apply_extra_request_body(
+            &mut body,
+            &self.config.extra_request_body,
+            &[
+                "messages",
+                "model",
+                "system",
+                "stream",
+                "__proto__",
+                "constructor",
+                "prototype",
+            ],
+        );
         apply_anthropic_reasoning(&mut body, &self.config);
         body
     }
@@ -524,6 +532,17 @@ impl LlmClient {
                 "maxOutputTokens": self.max_output_tokens()
             }
         });
+        apply_extra_request_body(
+            &mut body,
+            &self.config.extra_request_body,
+            &[
+                "contents",
+                "systemInstruction",
+                "__proto__",
+                "constructor",
+                "prototype",
+            ],
+        );
         apply_google_reasoning(&mut body, &self.config);
         body
     }
@@ -1028,6 +1047,21 @@ fn apply_openai_reasoning(body: &mut Value, config: &LlmConfig) {
             body["reasoning_effort"] = Value::String("xhigh".to_string())
         }
         _ => {}
+    }
+}
+
+fn apply_extra_request_body(
+    body: &mut Value,
+    extra: &BTreeMap<String, Value>,
+    protected_keys: &[&str],
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for (key, value) in extra {
+        if !protected_keys.iter().any(|k| *k == key.as_str()) {
+            obj.insert(key.clone(), value.clone());
+        }
     }
 }
 

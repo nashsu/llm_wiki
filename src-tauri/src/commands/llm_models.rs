@@ -45,7 +45,14 @@ fn build_models_url(req: &FetchProviderModelsRequest) -> Result<String, String> 
         } else {
             raw_base.trim_end_matches('/')
         };
-        return Ok(format!("{base}/models?pageSize=200"));
+        let stripped = base
+            .strip_suffix("/models")
+            .unwrap_or(base)
+            .trim_end_matches('/');
+        if stripped.ends_with("/v1beta") || stripped.ends_with("/v1") {
+            return Ok(format!("{stripped}/models?pageSize=200"));
+        }
+        return Ok(format!("{stripped}/v1beta/models?pageSize=200"));
     }
 
     if provider == "anthropic" || api_mode == "anthropic_messages" {
@@ -222,7 +229,7 @@ pub async fn fetch_provider_models(
                 headers.insert(HeaderName::from_static("x-api-key"), hv);
             }
         }
-    } else if provider != "ollama" {
+    } else {
         if let Some(key) = api_key {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 headers.insert(AUTHORIZATION, hv);
@@ -291,6 +298,19 @@ mod tests {
         assert_eq!(
             google,
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+        );
+
+        let google_proxy = build_models_url(&FetchProviderModelsRequest {
+            provider: "google".into(),
+            api_mode: None,
+            base_url: Some("https://gemini-proxy.example.com".into()),
+            api_key: None,
+            custom_headers: None,
+        })
+        .unwrap();
+        assert_eq!(
+            google_proxy,
+            "https://gemini-proxy.example.com/v1beta/models?pageSize=200"
         );
 
         let ollama = build_models_url(&FetchProviderModelsRequest {

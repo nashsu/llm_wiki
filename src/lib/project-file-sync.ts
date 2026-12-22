@@ -116,7 +116,7 @@ export async function startProjectFileSync(
   }
 }
 
-export async function stopProjectFileSync(): Promise<void> {
+export async function stopProjectFileSync(options?: { stopActiveWatcher?: boolean }): Promise<void> {
   startSeq++
   unlistenQueue?.()
   unlistenChanged?.()
@@ -131,9 +131,24 @@ export async function stopProjectFileSync(): Promise<void> {
   handledChangeTaskKeys.clear()
   useFileSyncStore.getState().clear()
   try {
-    const activeId = useWikiStore.getState().project?.id
-    if (allProjectsActiveProject && isTauriFileSyncRuntime() && activeId) {
-      // Keep background projects' native watchers alive across project switches.
+    const activeProject = useWikiStore.getState().project
+    const activeId = activeProject?.id
+    if (options?.stopActiveWatcher && activeId) {
+      backgroundWatchedProjects.delete(activeId)
+      await stopProjectFileWatcher(activeId)
+    } else if (allProjectsActiveProject && isTauriFileSyncRuntime() && activeId) {
+      // Keep the watcher alive only if this project is actually watch-enabled,
+      // and register it in backgroundWatchedProjects so stopAllProjectFileSync
+      // can deterministically tear it down later (zero watcher leaks).
+      if (activeSourceWatchConfig.enabled && activeProject) {
+        backgroundWatchedProjects.set(activeId, {
+          project: activeProject,
+          config: activeSourceWatchConfig,
+        })
+      } else {
+        backgroundWatchedProjects.delete(activeId)
+        await stopProjectFileWatcher(activeId)
+      }
     } else {
       await stopProjectFileWatcher()
     }
@@ -161,7 +176,7 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
       )
       if (freshTasks.length === 0) return
       const paths = [...new Set(freshTasks.map((task) => task.path))]
-      void processFileChangeBatch(watched.project, paths, freshTasks, watched.config, false)
+      void enqueueBackgroundFileChangeBatch(watched.project, paths, freshTasks, watched.config)
     }).then((unlisten) => {
       if (runId !== allProjectsRunId) {
         unlisten()
@@ -231,8 +246,13 @@ async function scanInactiveProjects(activeProject: WikiProject, runId: number): 
         )
         if (runId !== allProjectsRunId) return
         if (result.changedTasks.length > 0) {
-          const paths = [...new Set(result.changedTasks.map((task) => task.path))]
-          await processFileChangeBatch(project, paths, result.changedTasks, config, false)
+          const freshTasks = mergeChangeTasks(result.changedTasks).filter(
+            (task) => !handledChangeTaskKeys.has(changeTaskKey(task)),
+          )
+          if (freshTasks.length > 0) {
+            const paths = [...new Set(freshTasks.map((task) => task.path))]
+            await enqueueBackgroundFileChangeBatch(project, paths, freshTasks, config)
+          }
         }
       } catch (err) {
         console.warn(`[file-sync] failed to scan inactive project ${project.path}:`, err)
@@ -306,6 +326,34 @@ function changeTaskKey(task: FileChangeTask): string {
   return task.id
     ? `${task.id}:${version}`
     : `${task.projectId}:${task.path}:${task.kind}:${version}`
+}
+
+const backgroundBatchChains = new Map<string, Promise<void>>()
+
+function enqueueBackgroundFileChangeBatch(
+  project: WikiProject,
+  paths: string[],
+  tasks: FileChangeTask[],
+  config: SourceWatchConfig,
+): Promise<void> {
+  // Mark task keys synchronously before queueing so concurrent watcher events
+  // and 60s rescans cannot submit the same change batch twice.
+  const freshTasks = tasks.filter((task) => !handledChangeTaskKeys.has(changeTaskKey(task)))
+  if (freshTasks.length === 0) return Promise.resolve()
+  for (const task of freshTasks) {
+    handledChangeTaskKeys.add(changeTaskKey(task))
+  }
+  const prev = backgroundBatchChains.get(project.id) ?? Promise.resolve()
+  const next = prev
+    .catch(() => {})
+    .then(() => processFileChangeBatch(project, paths, freshTasks, config, false))
+    .finally(() => {
+      if (backgroundBatchChains.get(project.id) === next) {
+        backgroundBatchChains.delete(project.id)
+      }
+    })
+  backgroundBatchChains.set(project.id, next)
+  return next
 }
 
 async function processFileChangeBatch(

@@ -333,12 +333,6 @@ fn handle_request(
         }));
     }
     if path == "/mcp" || path == format!("{API_PREFIX}/mcp") {
-        if method == &Method::Get {
-            return crate::mcp_http::handle_mcp_info(app);
-        }
-        if method != &Method::Post {
-            return err(405, "Method not allowed");
-        }
         if !api_enabled(app) {
             return err(503, "API server is disabled in Settings → API Server");
         }
@@ -347,6 +341,12 @@ fn handle_request(
         }
         if !is_authorized(app, query, headers) {
             return err(401, "Unauthorized");
+        }
+        if method == &Method::Get {
+            return crate::mcp_http::handle_mcp_info(app, headers);
+        }
+        if method != &Method::Post {
+            return err(405, "Method not allowed");
         }
         return crate::mcp_http::handle_mcp_rpc(app, body, query, headers);
     }
@@ -517,10 +517,13 @@ fn wants_streaming_chat(
 
 fn body_limit_for_request(method: &Method, url: &str) -> usize {
     let (path, _) = split_url(url);
-    let parts = api_path_parts(&path);
     if method != &Method::Post {
         return MAX_BODY_BYTES;
     }
+    if path == "/mcp" || path == format!("{API_PREFIX}/mcp") {
+        return MAX_CHAT_BODY_BYTES;
+    }
+    let parts = api_path_parts(&path);
     match parts.as_deref() {
         Some(["projects", _, "chat"]) => MAX_CHAT_BODY_BYTES,
         Some(["projects", _, "pages", "write"]) => MAX_PAGE_WRITE_BODY_BYTES,
@@ -559,6 +562,14 @@ fn respond_options(request: tiny_http::Request, origin: Option<&str>) {
 }
 
 fn respond_json(request: tiny_http::Request, status: u16, body: Value, origin: Option<&str>) {
+    if (status == 202 || status == 204) && body.is_null() {
+        let mut response = Response::empty(StatusCode(status));
+        for header in cors_headers(origin) {
+            response.add_header(header);
+        }
+        let _ = request.respond(response);
+        return;
+    }
     let mut response = Response::from_string(body.to_string()).with_status_code(StatusCode(status));
     for header in cors_headers(origin) {
         response.add_header(header);
@@ -1890,11 +1901,16 @@ fn handle_write_page(app: &AppHandle, project_id: &str, body: &str) -> ApiRespon
         &req.content,
         req.allow_overwrite,
     ) {
-        Ok(result) => ok(json!({
-            "ok": true,
-            "projectId": project.id,
-            "result": result,
-        })),
+        Ok(result) => {
+            commands::search_index::invalidate_project_index_for_path(
+                &Path::new(&project.path).join(&req.path),
+            );
+            ok(json!({
+                "ok": true,
+                "projectId": project.id,
+                "result": result,
+            }))
+        }
         Err(error) => {
             let lower = error.to_ascii_lowercase();
             let status = if lower.contains("without allowoverwrite") {
@@ -1920,9 +1936,10 @@ impl Drop for PageEmbedSlot {
     }
 }
 
+#[allow(deprecated)]
 fn try_acquire_page_embed_slot() -> Option<PageEmbedSlot> {
     IN_FLIGHT_PAGE_EMBEDS
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             (current < MAX_IN_FLIGHT_PAGE_EMBEDS).then_some(current + 1)
         })
         .ok()
@@ -2743,6 +2760,20 @@ fn select_graph_page(
         edges,
         total_count,
         has_more,
+    }
+}
+
+pub(crate) fn invalidate_graph_cache_for_path(path: &Path) {
+    let Some(cache) = GRAPH_CACHE.get() else {
+        return;
+    };
+    let norm_target = path.to_string_lossy().replace('\\', "/");
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|proj_key, _| {
+            let prefix = proj_key.replace('\\', "/");
+            let prefix = prefix.trim_end_matches('/');
+            !(norm_target == prefix || norm_target.starts_with(&format!("{prefix}/")))
+        });
     }
 }
 

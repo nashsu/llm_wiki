@@ -18,6 +18,8 @@ const DEFAULT_CLOUD_API_BASE: &str = "https://mineru.net/api/v4";
 const DEFAULT_LOCAL_ENDPOINT: &str = "http://127.0.0.1:8000";
 const DEFAULT_CLI_COMMAND: &str = "mineru-kit parse {input} -o {output} --tier standard";
 const MAX_ACCURATE_PARSE_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const CLOUD_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 const LOCAL_POLL_TIMEOUT: Duration = Duration::from_secs(3600);
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -420,6 +422,9 @@ fn safe_asset_segment(seg: &str) -> String {
             cleaned.push(ch);
         }
     }
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
     let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         return "asset".to_string();
@@ -431,6 +436,7 @@ fn safe_asset_segment(seg: &str) -> String {
 }
 
 fn mineru_asset_rel_path(slug: &str, zip_path: &str) -> String {
+    let safe_slug = safe_asset_segment(slug);
     let safe_parts: Vec<String> = normalize_zip_rel_path(zip_path)
         .split('/')
         .map(safe_asset_segment)
@@ -441,7 +447,7 @@ fn mineru_asset_rel_path(slug: &str, zip_path: &str) -> String {
     } else {
         safe_parts.join("/")
     };
-    format!("media/{slug}/mineru/{safe_path}")
+    format!("media/{safe_slug}/mineru/{safe_path}")
 }
 
 fn encode_md_url(rel_path: &str) -> String {
@@ -524,9 +530,10 @@ fn extract_from_zip_bytes(
 
     let mut md_entries: Vec<(String, String)> = Vec::new();
     let mut image_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_uncompressed: u64 = 0;
 
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("Failed to read ZIP entry #{idx}: {e}"))?;
         if entry.is_dir() {
@@ -536,17 +543,37 @@ fn extract_from_zip_bytes(
         if name.is_empty() {
             continue;
         }
-        if name.to_ascii_lowercase().ends_with(".md") {
-            let mut text = String::new();
-            entry
-                .read_to_string(&mut text)
-                .map_err(|e| format!("Failed to read markdown '{name}' from ZIP: {e}"))?;
+        let is_md = name.to_ascii_lowercase().ends_with(".md");
+        let is_img = asset_options.is_some() && is_image_ext(&name);
+        if !is_md && !is_img {
+            continue;
+        }
+        let remaining_total = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_uncompressed);
+        let entry_limit = MAX_ZIP_ENTRY_BYTES.min(remaining_total);
+        if entry_limit == 0 {
+            return Err(format!(
+                "MinerU ZIP uncompressed payload exceeds {} MB safety limit",
+                MAX_ZIP_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        let mut buf = Vec::new();
+        entry
+            .take(entry_limit + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read '{name}' from ZIP: {e}"))?;
+        if (buf.len() as u64) > entry_limit {
+            return Err(format!(
+                "MinerU ZIP entry '{name}' exceeds safety size limit ({} MB entry / {} MB total)",
+                MAX_ZIP_ENTRY_BYTES / (1024 * 1024),
+                MAX_ZIP_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+        if is_md {
+            let text = String::from_utf8(buf)
+                .map_err(|e| format!("Invalid UTF-8 in markdown '{name}' from ZIP: {e}"))?;
             md_entries.push((name, text));
-        } else if asset_options.is_some() && is_image_ext(&name) {
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read image '{name}' from ZIP: {e}"))?;
+        } else {
             image_entries.push((name, buf));
         }
     }
@@ -830,10 +857,11 @@ fn save_inline_data_uri_images(
     let Some(opts) = asset_options else {
         return Ok((Vec::new(), HashMap::new()));
     };
+    let safe_slug = safe_asset_segment(&opts.source_summary_slug);
     let media_dir = Path::new(&opts.project_path)
         .join("wiki")
         .join("media")
-        .join(&opts.source_summary_slug)
+        .join(&safe_slug)
         .join("mineru")
         .join("images");
     fs::create_dir_all(&media_dir)
@@ -855,8 +883,7 @@ fn save_inline_data_uri_images(
         fs::write(&abs_path, &bytes)
             .map_err(|e| format!("Failed to write inline MinerU image: {e}"))?;
         let rel_path = format!(
-            "media/{}/mineru/images/{safe_name}",
-            opts.source_summary_slug
+            "media/{safe_slug}/mineru/images/{safe_name}",
         );
         let abs_str = abs_path.to_string_lossy().replace('\\', "/");
         let source_name = Path::new(&normalize_zip_rel_path(raw_name))
@@ -1671,30 +1698,44 @@ async fn parse_local_cli(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let out_dir = std::env::temp_dir().join(format!(
         "llm-wiki-mineru-cli-{}-{ts}",
         std::process::id()
     ));
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Failed to create MinerU CLI temp dir: {e}"))?;
+    let _temp_guard = TempDirGuard(out_dir.clone());
 
     let input_str = source_path.to_string_lossy().to_string();
     let output_str = out_dir.to_string_lossy().to_string();
     let argv = split_cli_template(template, &input_str, &output_str)?;
 
     let mut cmd = Command::new(&argv[0]);
+    cmd.kill_on_drop(true);
     if argv.len() > 1 {
         cmd.args(&argv[1..]);
     }
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(LOCAL_POLL_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            format!(
+                "MinerU CLI '{}' timed out after {} seconds",
+                argv[0],
+                LOCAL_POLL_TIMEOUT.as_secs()
+            )
+        })?
         .map_err(|e| format!("Failed to launch MinerU CLI '{}': {e}", argv[0]))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let _ = fs::remove_dir_all(&out_dir);
         return Err(format!(
             "MinerU CLI exited with {}: {}",
             output.status,
@@ -1739,7 +1780,6 @@ async fn parse_local_cli(
         .cloned();
 
     let Some(md_path) = md_path else {
-        let _ = fs::remove_dir_all(&out_dir);
         return Err("MinerU CLI succeeded but produced no Markdown file".to_string());
     };
 
@@ -1788,7 +1828,6 @@ async fn parse_local_cli(
         }
     }
 
-    let _ = fs::remove_dir_all(&out_dir);
     let markdown = rewrite_markdown_images(&raw_md, &path_map);
     Ok(MineruParseResponse {
         markdown,
@@ -1796,18 +1835,30 @@ async fn parse_local_cli(
     })
 }
 
+fn sha256_file_streaming(src: &Path) -> Option<String> {
+    let meta = fs::metadata(src).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ACCURATE_PARSE_BYTES {
+        return None;
+    }
+    let mut file = fs::File::open(src).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 fn mineru_cache_path(
     config: &MineruRustConfig,
     src: &Path,
     asset_options: &MineruAssetOptions,
 ) -> Option<PathBuf> {
-    if !src.is_file() {
-        return None;
-    }
-    let bytes = fs::read(src).ok()?;
-    let mut file_hasher = Sha256::new();
-    file_hasher.update(&bytes);
-    let file_hex = format!("{:x}", file_hasher.finalize());
+    let file_hex = sha256_file_streaming(src)?;
     let file_prefix = &file_hex[..24.min(file_hex.len())];
 
     let mut cfg_hasher = Sha256::new();
@@ -1816,10 +1867,14 @@ fn mineru_cache_path(
         .as_ref()
         .and_then(|m| serde_json::to_string(m).ok())
         .unwrap_or_default();
+    let safe_slug = safe_asset_segment(&asset_options.source_summary_slug);
     let cfg_sig = format!(
-        "v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}",
+        "v3|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}",
+        safe_slug,
         config.backend.as_deref().unwrap_or("cloud"),
+        config.cloud_endpoint.as_deref().unwrap_or(DEFAULT_CLOUD_API_BASE),
         config.local_endpoint.as_deref().unwrap_or(DEFAULT_LOCAL_ENDPOINT),
+        config.cli_command.as_deref().unwrap_or(DEFAULT_CLI_COMMAND),
         config.model_version.as_deref().unwrap_or(""),
         config.custom_model_version.as_deref().unwrap_or(""),
         config.local_backend.as_deref().unwrap_or(""),
@@ -2169,5 +2224,66 @@ mod tests {
         }
         let res = extract_from_zip_bytes(buf.get_ref(), None).unwrap();
         assert_eq!(res.markdown, "# MinerU 4.4.6 output");
+    }
+
+    #[test]
+    fn cache_path_isolates_slug_and_cli_command_and_sanitizes_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "llm-wiki-mineru-cache-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("sample.pdf");
+        fs::write(&pdf, b"%PDF-1.4 dummy content").unwrap();
+
+        let base_cfg = MineruRustConfig {
+            backend: Some("cli".into()),
+            token: None,
+            cloud_endpoint: None,
+            model_version: None,
+            custom_model_version: None,
+            local_endpoint: None,
+            local_token: None,
+            local_backend: None,
+            custom_local_backend: None,
+            local_tier: Some("standard".into()),
+            local_effort: None,
+            local_parse_method: None,
+            local_language: None,
+            local_formula_enabled: None,
+            local_table_enabled: None,
+            local_image_analysis: None,
+            local_server_url: None,
+            cli_command: Some("mineru-kit parse {input} -o {output} --tier standard".into()),
+            extra_params: None,
+            custom_headers: None,
+        };
+        let opts_a = MineruAssetOptions {
+            project_path: dir.to_string_lossy().to_string(),
+            source_summary_slug: "doc-a".into(),
+        };
+        let opts_b = MineruAssetOptions {
+            project_path: dir.to_string_lossy().to_string(),
+            source_summary_slug: "doc-b".into(),
+        };
+        let p_a = mineru_cache_path(&base_cfg, &pdf, &opts_a).unwrap();
+        let p_b = mineru_cache_path(&base_cfg, &pdf, &opts_b).unwrap();
+        assert_ne!(p_a, p_b, "different slugs must not collide in mineru-cache");
+
+        let cli_cfg2 = MineruRustConfig {
+            cli_command: Some("mineru-kit parse {input} -o {output} --tier advanced".into()),
+            ..base_cfg
+        };
+        let p_a2 = mineru_cache_path(&cli_cfg2, &pdf, &opts_a).unwrap();
+        assert_ne!(p_a, p_a2, "changing cli_command must bust mineru-cache");
+
+        let safe = mineru_asset_rel_path("../../escape", "images/a.png");
+        assert!(!safe.contains(".."));
+        assert!(safe.starts_with("media/"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

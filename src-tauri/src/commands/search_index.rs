@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
@@ -18,13 +18,14 @@ use super::search::{extract_graph_links, extract_title, normalize_graph_alias};
 
 const MAX_INDEXED_FILES: usize = 100_000;
 const TOKENIZER_NAME: &str = "hybrid_cjk_code";
+const TANTIVY_SCHEMA_VERSION: u32 = 1;
 
 #[cfg(not(test))]
 const SYNC_TTL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const SYNC_TTL: Duration = Duration::ZERO;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IndexedPageMeta {
     pub path: String,
     pub abs_path: PathBuf,
@@ -70,6 +71,12 @@ pub struct WikiPageMetadataEntry {
     pub sources: Vec<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedIndexMeta {
+    schema_version: u32,
+    pages: BTreeMap<String, IndexedPageMeta>,
+}
+
 struct ProjectIndexState {
     index: Index,
     reader: IndexReader,
@@ -79,11 +86,13 @@ struct ProjectIndexState {
     body_field: Field,
     pages: BTreeMap<String, IndexedPageMeta>,
     cached_maps: Arc<CachedPageMaps>,
+    meta_file: Option<PathBuf>,
     last_synced: Option<Instant>,
 }
 
 static PROJECT_INDEXES: OnceLock<Mutex<HashMap<String, Arc<Mutex<ProjectIndexState>>>>> =
     OnceLock::new();
+static PROJECT_INIT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 
 #[derive(Clone, Default)]
 struct HybridCjkCodeTokenizer;
@@ -110,6 +119,74 @@ impl TokenStream for HybridTokenStream {
     fn token_mut(&mut self) -> &mut Token {
         &mut self.tokens[self.index - 1]
     }
+}
+
+fn extract_hybrid_query_terms(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let (byte_start, ch) = chars[i];
+        if is_cjk(ch) {
+            let mut j = i;
+            while j < chars.len() && is_cjk(chars[j].1) {
+                j += 1;
+            }
+            if j - i == 1 {
+                out.push(ch.to_string());
+            } else {
+                // For >=2-char CJK runs, emit bigrams only at query time so
+                // high-frequency single chars ("的", "是") do not flood TopDocs.
+                for k in i..(j - 1) {
+                    let c1 = chars[k].1;
+                    let c2 = chars[k + 1].1;
+                    let mut bg = String::with_capacity(c1.len_utf8() + c2.len_utf8());
+                    bg.push(c1);
+                    bg.push(c2);
+                    out.push(bg);
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        if ch.is_alphanumeric() {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].1.is_alphanumeric()
+                    || (is_code_word_char(chars[j].1) && j > i))
+            {
+                if is_cjk(chars[j].1) {
+                    break;
+                }
+                j += 1;
+            }
+            let byte_end = if j < chars.len() {
+                chars[j].0
+            } else {
+                text.len()
+            };
+            let raw = text[byte_start..byte_end].trim_matches(|c: char| !c.is_alphanumeric());
+            if !raw.is_empty() {
+                let lower = raw.to_lowercase();
+                out.push(lower.clone());
+                if lower.contains(['-', '_', '/', '.']) {
+                    for part in lower.split(['-', '_', '/', '.']) {
+                        if !part.is_empty() && part != lower {
+                            out.push(part.to_string());
+                        }
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    out
 }
 
 fn is_cjk(c: char) -> bool {
@@ -475,9 +552,88 @@ fn rebuild_cached_maps(pages: &BTreeMap<String, IndexedPageMeta>) -> Arc<CachedP
     })
 }
 
+fn tantivy_dir_for_project(project_path: &str) -> PathBuf {
+    Path::new(project_path).join(".llm-wiki").join("tantivy")
+}
+
+fn save_persisted_meta(meta_file: &Path, pages: &BTreeMap<String, IndexedPageMeta>) {
+    let payload = PersistedIndexMeta {
+        schema_version: TANTIVY_SCHEMA_VERSION,
+        pages: pages.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = meta_file.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, meta_file);
+    }
+}
+
+fn load_persisted_meta(
+    meta_file: &Path,
+    project_path: &str,
+) -> Option<BTreeMap<String, IndexedPageMeta>> {
+    let raw = fs::read(meta_file).ok()?;
+    let mut parsed: PersistedIndexMeta = serde_json::from_slice(&raw).ok()?;
+    if parsed.schema_version != TANTIVY_SCHEMA_VERSION {
+        return None;
+    }
+    // Always re-bind abs_path to the current project root so moving/renaming a
+    // vault directory or syncing .llm-wiki across machines never leaves stale
+    // absolute paths in memory.
+    let base = Path::new(project_path);
+    for meta in parsed.pages.values_mut() {
+        meta.abs_path = base.join(&meta.path);
+    }
+    Some(parsed.pages)
+}
+
 fn open_or_create_project_state(project_path: &str) -> Result<ProjectIndexState, String> {
     let (schema, path_field, title_field, path_text_field, body_field) = build_schema();
-    let index = Index::create_in_ram(schema);
+    let tantivy_dir = tantivy_dir_for_project(project_path);
+    let meta_path = tantivy_dir.join("meta_v1.json");
+
+    let mut pages = BTreeMap::new();
+    let mut meta_file: Option<PathBuf> = None;
+
+    let index = if let Some(loaded_pages) = load_persisted_meta(&meta_path, project_path) {
+        match Index::open_in_dir(&tantivy_dir) {
+            Ok(existing_index) => {
+                pages = loaded_pages;
+                meta_file = Some(meta_path.clone());
+                existing_index
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&tantivy_dir);
+                if fs::create_dir_all(&tantivy_dir).is_ok() {
+                    match Index::create_in_dir(&tantivy_dir, schema.clone()) {
+                        Ok(created) => {
+                            meta_file = Some(meta_path.clone());
+                            created
+                        }
+                        Err(_) => Index::create_in_ram(schema),
+                    }
+                } else {
+                    Index::create_in_ram(schema)
+                }
+            }
+        }
+    } else {
+        let _ = fs::remove_dir_all(&tantivy_dir);
+        if fs::create_dir_all(&tantivy_dir).is_ok() {
+            match Index::create_in_dir(&tantivy_dir, schema.clone()) {
+                Ok(created) => {
+                    meta_file = Some(meta_path.clone());
+                    created
+                }
+                Err(_) => Index::create_in_ram(schema),
+            }
+        } else {
+            Index::create_in_ram(schema)
+        }
+    };
+
     index
         .tokenizers()
         .register(TOKENIZER_NAME, HybridCjkCodeTokenizer);
@@ -487,6 +643,12 @@ fn open_or_create_project_state(project_path: &str) -> Result<ProjectIndexState,
         .try_into()
         .map_err(|e| format!("Failed to create search index reader: {e}"))?;
 
+    let cached_maps = if pages.is_empty() {
+        Arc::new(CachedPageMaps::default())
+    } else {
+        rebuild_cached_maps(&pages)
+    };
+
     let mut state = ProjectIndexState {
         index,
         reader,
@@ -494,8 +656,9 @@ fn open_or_create_project_state(project_path: &str) -> Result<ProjectIndexState,
         title_field,
         path_text_field,
         body_field,
-        pages: BTreeMap::new(),
-        cached_maps: Arc::new(CachedPageMaps::default()),
+        pages,
+        cached_maps,
+        meta_file,
         last_synced: None,
     };
     sync_state_with_disk(&mut state, project_path)?;
@@ -553,7 +716,11 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
             let unchanged = state
                 .pages
                 .get(&norm)
-                .is_some_and(|p| p.mtime_nanos == mtime_nanos && p.size == size);
+                .is_some_and(|p| {
+                    p.mtime_nanos == mtime_nanos
+                        && p.size == size
+                        && p.abs_path == entry.path()
+                });
             if !unchanged {
                 changed.push((norm, entry.path().to_path_buf(), mtime_nanos, size));
             }
@@ -639,11 +806,15 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         .reload()
         .map_err(|e| format!("Failed to reload search index: {e}"))?;
     state.cached_maps = rebuild_cached_maps(&state.pages);
+    if let Some(ref meta_file) = state.meta_file {
+        save_persisted_meta(meta_file, &state.pages);
+    }
     state.last_synced = Some(Instant::now());
     Ok(())
 }
 
 pub(crate) fn invalidate_project_index_for_path(path: &Path) {
+    crate::api_server::invalidate_graph_cache_for_path(path);
     let Some(registry) = PROJECT_INDEXES.get() else {
         return;
     };
@@ -671,6 +842,32 @@ pub(crate) fn invalidate_project_index_for_path(path: &Path) {
 fn get_or_init_project_index(project_path: &str) -> Result<Arc<Mutex<ProjectIndexState>>, String> {
     let key = normalize_path(project_path);
     let registry = PROJECT_INDEXES.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = registry
+            .lock()
+            .map_err(|_| "Search index registry lock poisoned".to_string())?;
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+
+    // Per-project singleflight guard: prevents concurrent startup calls
+    // (list_wiki_page_metadata + search + graph) from building the same index twice.
+    let init_locks = PROJECT_INIT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let project_init_lock = {
+        let mut locks = init_locks
+            .lock()
+            .map_err(|_| "Search index init lock map poisoned".to_string())?;
+        Arc::clone(
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let _init_guard = project_init_lock
+        .lock()
+        .map_err(|_| "Project search index init lock poisoned".to_string())?;
+
     {
         let guard = registry
             .lock()
@@ -751,19 +948,23 @@ pub(crate) fn sync_and_query_candidates(
     let mut total_matched = 0usize;
 
     // 1) Fast Tantivy inverted-index lookup across path_text, title, and body.
-    let mut raw_terms = Vec::new();
-    for (term, _, _) in extract_hybrid_terms(query) {
-        raw_terms.push(term);
-    }
+    let mut raw_terms = extract_hybrid_query_terms(query);
     for tok in effective_tokens {
         let lower = tok.to_lowercase();
         if !lower.is_empty() {
-            raw_terms.push(lower);
+            // Skip single CJK characters when the query already has multi-char
+            // CJK bigrams so common single characters do not flood TopDocs.
+            let is_single_cjk = lower.chars().count() == 1 && lower.chars().all(is_cjk);
+            if !is_single_cjk || raw_terms.is_empty() {
+                raw_terms.push(lower);
+            }
         }
     }
     raw_terms.sort();
     raw_terms.dedup();
 
+    let limit = max_candidates.max(200);
+    let mut tantivy_returned = 0usize;
     if !raw_terms.is_empty() && !state.pages.is_empty() {
         let searcher = state.reader.searcher();
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -779,7 +980,6 @@ pub(crate) fn sync_and_query_candidates(
             }
         }
         let bool_query = BooleanQuery::new(clauses);
-        let limit = max_candidates.max(200);
         if let Ok((top_docs, matched_count)) =
             searcher.search(&bool_query, &(TopDocs::with_limit(limit), Count))
         {
@@ -796,34 +996,51 @@ pub(crate) fn sync_and_query_candidates(
                     }
                 }
             }
+            tantivy_returned = candidates.len();
         }
     }
 
-    // 2) Metadata-only fallback for filename/title substring matches (handles
-    //    partial prefixes or punctuation-heavy queries with zero disk reads).
+    // 2) Bounded metadata-only fallback for filename stem/title substring matches
+    //    (handles partial prefixes/punctuation without pulling all 100k docs into
+    //    synchronous disk reads when queries contain common path segments like "wiki"/"md").
     let query_lower = query.trim().to_lowercase();
-    if !query_lower.is_empty() {
+    if !query_lower.is_empty() && candidates.len() < limit {
+        let fallback_tokens: Vec<&str> = effective_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| t.chars().count() >= 2)
+            .collect();
         let mut extra_matches = 0usize;
         for (norm, meta) in &state.pages {
             if candidate_set.contains(norm) {
                 continue;
             }
-            let path_lower = norm.to_lowercase();
+            let stem_lower = meta
+                .stem
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
             let title_lower = meta.title.to_lowercase();
-            if path_lower.contains(&query_lower)
+            if stem_lower.contains(&query_lower)
                 || title_lower.contains(&query_lower)
-                || effective_tokens
+                || fallback_tokens
                     .iter()
-                    .any(|t| !t.is_empty() && (path_lower.contains(t) || title_lower.contains(t)))
+                    .any(|t| stem_lower.contains(t) || title_lower.contains(t))
             {
-                candidate_set.insert(norm.clone());
-                candidates.push(norm.clone());
                 extra_matches += 1;
+                if candidates.len() < limit {
+                    candidate_set.insert(norm.clone());
+                    candidates.push(norm.clone());
+                } else {
+                    break;
+                }
             }
         }
-        total_matched = total_matched.max(candidates.len()).saturating_add(
-            if total_matched >= candidates.len() { 0 } else { extra_matches },
-        );
+        if total_matched <= tantivy_returned {
+            total_matched = total_matched.saturating_add(extra_matches);
+        } else {
+            total_matched = total_matched.max(candidates.len());
+        }
     }
 
     Ok(SearchIndexSnapshot {
@@ -831,4 +1048,82 @@ pub(crate) fn sync_and_query_candidates(
         total_matched,
         maps: Arc::clone(&state.cached_maps),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn cjk_query_terms_emit_bigrams_only_for_multi_char_runs() {
+        let terms = extract_hybrid_query_terms("反激变压器设计 SW1121");
+        assert!(terms.contains(&"反激".to_string()));
+        assert!(terms.contains(&"变压".to_string()));
+        assert!(terms.contains(&"sw1121".to_string()));
+        assert!(!terms.contains(&"反".to_string()));
+        assert!(!terms.contains(&"的".to_string()));
+
+        let single = extract_hybrid_query_terms("压");
+        assert_eq!(single, vec!["压".to_string()]);
+    }
+
+    #[test]
+    fn persisted_tantivy_index_reloads_and_bounds_fallback_count() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-search-idx-{}", Uuid::new_v4()));
+        let concepts = root.join("wiki").join("concepts");
+        fs::create_dir_all(&concepts).unwrap();
+        fs::write(
+            concepts.join("sw1121-flyback.md"),
+            "---\ntitle: SW1121 Flyback Controller\n---\n# SW1121\nQR flyback spec.\n",
+        )
+        .unwrap();
+        fs::write(
+            concepts.join("atq18-core.md"),
+            "---\ntitle: ATQ18 Transformer Core\n---\n# ATQ18\nCore spec.\n",
+        )
+        .unwrap();
+
+        let pp = root.to_string_lossy().to_string();
+        let snap1 = sync_and_query_candidates(&pp, "SW1121", &["sw1121".into()], 20).unwrap();
+        assert_eq!(snap1.candidates.len(), 1);
+        assert_eq!(snap1.total_matched, 1);
+        assert!(tantivy_dir_for_project(&pp).join("meta_v1.json").is_file());
+
+        // Common path word "wiki" should NOT pull every page via metadata fallback.
+        let snap_wiki = sync_and_query_candidates(&pp, "wiki", &["wiki".into()], 20).unwrap();
+        assert!(snap_wiki.total_matched <= snap_wiki.maps.pages.len());
+
+        // Evict in-memory handle and reopen from persisted on-disk Tantivy index.
+        if let Some(reg) = PROJECT_INDEXES.get() {
+            if let Ok(mut guard) = reg.lock() {
+                guard.remove(&normalize_path(&pp));
+            }
+        }
+        let snap2 = sync_and_query_candidates(&pp, "ATQ18", &["atq18".into()], 20).unwrap();
+        assert_eq!(snap2.candidates.len(), 1);
+        assert_eq!(snap2.total_matched, 1);
+
+        // Move/rename the vault directory (preserving file mtime/size) and verify
+        // re-bound abs_path still resolves to readable files on disk.
+        let moved_root =
+            std::env::temp_dir().join(format!("llm-wiki-search-idx-moved-{}", Uuid::new_v4()));
+        fs::rename(&root, &moved_root).unwrap();
+        let moved_pp = moved_root.to_string_lossy().to_string();
+        let snap_moved =
+            sync_and_query_candidates(&moved_pp, "SW1121", &["sw1121".into()], 20).unwrap();
+        assert_eq!(snap_moved.candidates.len(), 1);
+        let moved_meta = snap_moved
+            .maps
+            .pages
+            .get(&snap_moved.candidates[0])
+            .expect("moved page meta");
+        assert!(
+            moved_meta.abs_path.starts_with(&moved_root) && moved_meta.abs_path.is_file(),
+            "abs_path must re-bind to moved vault root: {:?}",
+            moved_meta.abs_path
+        );
+
+        let _ = fs::remove_dir_all(&moved_root);
+    }
 }

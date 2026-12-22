@@ -15,7 +15,9 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { parseWithMineruResult } from "@/lib/mineru"
 import { useChatStore } from "@/stores/chat-store"
 import { useActivityStore } from "@/stores/activity-store"
-import { useReviewStore, type ReviewItem } from "@/stores/review-store"
+import { reviewIdFor, useReviewStore, type ReviewItem } from "@/stores/review-store"
+import { loadReviewItems, saveReviewItems } from "@/lib/persist"
+import { loadOutputLanguage, loadSourceWatchConfig } from "@/lib/project-store"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import {
   sourceIdentityForPath,
@@ -602,8 +604,11 @@ export function parseFileBlocks(text: string): ParseFileBlocksResult {
  * Build the language rule for ingest prompts.
  * Uses the user's configured output language, falling back to source content detection.
  */
-export function languageRule(sourceContent: string = ""): string {
-  return buildLanguageDirective(sourceContent)
+export function languageRule(
+  sourceContent: string = "",
+  configuredLanguage?: string,
+): string {
+  return buildLanguageDirective(sourceContent, configuredLanguage)
 }
 
 /**
@@ -622,6 +627,12 @@ export interface AutoIngestOptions {
    * the project mutex; autoIngest always acquires it inside this callback.
    */
   runCommit?: IngestCommitRunner
+  /**
+   * Project ID being ingested. Used to isolate per-project settings (output
+   * language, source-watch config, review persistence, and foreground UI
+   * stores) when background multi-vault ingestion runs concurrently.
+   */
+  projectId?: string
 }
 
 export async function autoIngest(
@@ -715,7 +726,52 @@ async function autoIngestImpl(
 ): Promise<string[]> {
   const pp = normalizePath(projectPath)
   const sp = normalizePath(sourcePath)
-  const activity = useActivityStore.getState()
+  const targetProjectId = options?.projectId
+  const isForegroundProject = (): boolean => {
+    const active = useWikiStore.getState().project
+    if (!active) return !targetProjectId
+    if (targetProjectId) return active.id === targetProjectId
+    return normalizePath(active.path) === pp
+  }
+  const foregroundAtStart = isForegroundProject()
+  let lastActivityError = ""
+  const activity = {
+    addItem: (item: Parameters<ReturnType<typeof useActivityStore.getState>["addItem"]>[0]): string => {
+      if (!foregroundAtStart) return ""
+      return useActivityStore.getState().addItem(item)
+    },
+    updateItem: (
+      id: string,
+      patch: Parameters<ReturnType<typeof useActivityStore.getState>["updateItem"]>[1],
+    ): void => {
+      if (patch.status === "error" && patch.detail) {
+        lastActivityError = patch.detail
+      }
+      if (!id) return
+      useActivityStore.getState().updateItem(id, patch)
+    },
+  }
+  const projectOutputLanguage: string = await (async () => {
+    if (foregroundAtStart || !targetProjectId) {
+      return useWikiStore.getState().outputLanguage
+    }
+    try {
+      return (await loadOutputLanguage(targetProjectId)) ?? "auto"
+    } catch {
+      return "auto"
+    }
+  })()
+  const projectPersistExtractedMarkdown: boolean = await (async () => {
+    if (foregroundAtStart || !targetProjectId) {
+      return Boolean(useWikiStore.getState().sourceWatchConfig.persistExtractedMarkdown)
+    }
+    try {
+      const cfg = await loadSourceWatchConfig(targetProjectId)
+      return Boolean(cfg?.persistExtractedMarkdown)
+    } catch {
+      return false
+    }
+  })()
   const fileName = getFileName(sp)
   const sourceIdentity = sourceIdentityForPath(pp, sp)
   const sourceSummarySlug = sourceSummarySlugFromIdentity(sourceIdentity)
@@ -805,7 +861,7 @@ async function autoIngestImpl(
     tryReadFile(`${pp}/wiki/index.md`),
     tryReadFile(`${pp}/wiki/overview.md`),
   ])
-  if (useWikiStore.getState().sourceWatchConfig.persistExtractedMarkdown) {
+  if (projectPersistExtractedMarkdown) {
     try {
       await persistParsedMarkdown(pp, sp, sourceContent)
     } catch (err) {
@@ -882,7 +938,7 @@ async function autoIngestImpl(
                     isSavedImagePromptUrl(pp, sourceSummarySlug, url),
                   urlToAbsPath: (url) => promptImageUrlToAbs(pp, url),
                   concurrency: mmCfg.concurrency,
-                  outputLanguage: getLanguagePromptName(getOutputLanguage(sourceContent)),
+                  outputLanguage: getLanguagePromptName(getOutputLanguage(sourceContent, projectOutputLanguage)),
                   onProgress: (done, total) =>
                     activity.updateItem(activityId, {
                       detail: `Captioning images... ${done}/${total}`,
@@ -901,7 +957,7 @@ async function autoIngestImpl(
             sourceIdentity,
             sourceSummarySlug,
             savedImages,
-            getLanguagePromptName(getOutputLanguage(sourceContent)),
+            getLanguagePromptName(getOutputLanguage(sourceContent, projectOutputLanguage)),
           )
           // Re-embed the source-summary page so caption text lands
           // in the search index. Without this step, search by image
@@ -1034,7 +1090,7 @@ async function autoIngestImpl(
           shouldCaption: (url) => url.startsWith(ourMediaPrefix) || isSavedImagePromptUrl(pp, sourceSummarySlug, url),
           urlToAbsPath: (url) => promptImageUrlToAbs(pp, url),
           concurrency: mmCfg.concurrency,
-          outputLanguage: getLanguagePromptName(getOutputLanguage(enrichedSourceContent)),
+          outputLanguage: getLanguagePromptName(getOutputLanguage(enrichedSourceContent, projectOutputLanguage)),
           onProgress: (done, total) =>
             activity.updateItem(activityId, {
               detail: `Captioning images... ${done}/${total}`,
@@ -1075,6 +1131,7 @@ async function autoIngestImpl(
       sourceBudget,
       activityId,
       signal,
+      projectOutputLanguage,
     )
     if (longSourcePlan.chunked) {
       sourceContext = longSourcePlan.sourceContext
@@ -1100,7 +1157,7 @@ async function autoIngestImpl(
     await streamChat(
       llmConfig,
       [
-        { role: "system", content: buildAnalysisPrompt(purpose, index, sourceContext, schema) },
+        { role: "system", content: buildAnalysisPrompt(purpose, index, sourceContext, schema, projectOutputLanguage) },
         { role: "user", content: `Analyze this source document:\n\n**File:** ${sourceIdentity}${folderContext ? `\n**Folder context:** ${folderContext}` : ""}\n\n---\n\n${sourceContext}` },
       ],
       {
@@ -1125,9 +1182,14 @@ async function autoIngestImpl(
   // A silent `return []` here would look like success to the queue
   // runner and cause the task to be filter()'d out. Throw instead so
   // processNext's catch-block path (retry / mark failed) engages.
-  const analysisActivity = useActivityStore.getState().items.find((i) => i.id === activityId)
+  const analysisActivity = activityId
+    ? useActivityStore.getState().items.find((i) => i.id === activityId)
+    : undefined
   if (analysisActivity?.status === "error") {
     throw new Error(analysisActivity.detail || "Analysis stream failed")
+  }
+  if (lastActivityError) {
+    throw new Error(lastActivityError)
   }
 
   // ── Step 2: Generation ────────────────────────────────────────
@@ -1155,7 +1217,7 @@ async function autoIngestImpl(
     await streamChat(
       llmConfig,
       [
-        { role: "system", content: buildGenerationPrompt(schema, purpose, index, sourceIdentity, overview, sourceContext, sourceSummaryPath) },
+        { role: "system", content: buildGenerationPrompt(schema, purpose, index, sourceIdentity, overview, sourceContext, sourceSummaryPath, projectOutputLanguage) },
         {
           role: "user",
           content: [
@@ -1246,6 +1308,7 @@ async function autoIngestImpl(
               sourceContext,
               generation,
               llmConfig.maxContextSize,
+              projectOutputLanguage,
             ),
           },
           {
@@ -1291,6 +1354,7 @@ async function autoIngestImpl(
     activityId,
     onFileWritten,
     previouslyCompletedPaths.includes(sourceSummaryPath),
+    projectOutputLanguage,
   )
   throwIfIngestAborted(signal, activityId)
   const writtenPaths = uniqueNormalizedPaths([
@@ -1326,6 +1390,7 @@ async function autoIngestImpl(
                 analysis,
                 sourceContext,
                 maxContextSize: llmConfig.maxContextSize,
+                outputLanguage: projectOutputLanguage,
               },
             ),
           },
@@ -1370,6 +1435,7 @@ async function autoIngestImpl(
           activityId,
           onFileWritten,
           writtenPaths.includes(sourceSummaryPath),
+          projectOutputLanguage,
         )
         // Match successful writes against the paths requested from the model,
         // not the final on-disk paths. writeFileBlocks may legitimately rewrite
@@ -1485,13 +1551,13 @@ async function autoIngestImpl(
       sourceIdentity,
       sourceSummarySlug,
       savedImages,
-      getLanguagePromptName(getOutputLanguage(sourceContent)),
+      getLanguagePromptName(getOutputLanguage(sourceContent, projectOutputLanguage)),
     )
   }
 
   if (writtenPaths.length > 0) {
     try {
-      await refreshProjectFileTree(pp, { bumpDataVersion: true })
+      await refreshProjectFileTree(pp, { projectId: targetProjectId, bumpDataVersion: true })
     } catch {
       // ignore
     }
@@ -1556,7 +1622,29 @@ async function autoIngestImpl(
     ...parseReviewBlocks(reviewSuggestionOutput, sp),
   ]
   if (reviewItems.length > 0) {
-    useReviewStore.getState().addItems(reviewItems)
+    if (isForegroundProject()) {
+      useReviewStore.getState().addItems(reviewItems)
+    } else {
+      // Background multi-vault ingest: persist directly to target project's
+      // review.json so items never leak into the active foreground vault.
+      try {
+        const existing = await loadReviewItems(pp)
+        const existingIds = new Set(existing.map((it) => it.id))
+        const now = Date.now()
+        const additions: ReviewItem[] = []
+        for (const item of reviewItems) {
+          const id = reviewIdFor(item)
+          if (existingIds.has(id)) continue
+          existingIds.add(id)
+          additions.push({ ...item, id, resolved: false, createdAt: now })
+        }
+        if (additions.length > 0) {
+          await saveReviewItems(pp, [...existing, ...additions])
+        }
+      } catch (err) {
+        console.warn(`[ingest] Failed to persist background review items for "${pp}":`, err)
+      }
+    }
   }
 
   // ── Step 5: Save to cache ───────────────────────────────────
@@ -2124,6 +2212,7 @@ async function writeFileBlocks(
   activityId?: string,
   onFileWritten?: (relativePath: string) => void,
   summaryAlreadyWritten = false,
+  configuredOutputLanguage?: string,
 ): Promise<{
   writtenPaths: string[]
   completedInputPaths: string[]
@@ -2150,7 +2239,7 @@ async function writeFileBlocks(
   const hardFailures: string[] = []
   const projectSchemaRouting = await loadProjectWikiSchemaRouting(projectPath)
 
-  const targetLang = useWikiStore.getState().outputLanguage
+  const targetLang = configuredOutputLanguage ?? useWikiStore.getState().outputLanguage
   const today = currentWikiDate()
 
   for (const { path: rawRelativePath, content: rawContent } of blocks) {
@@ -2458,12 +2547,13 @@ export function buildAnalysisPrompt(
   index: string,
   sourceContent: string = "",
   schema: string = "",
+  configuredLanguage?: string,
 ): string {
   return [
     "You are an expert research analyst. Read the source document and produce a structured analysis.",
     "Do not output chain-of-thought, hidden reasoning, or a thinking transcript. Reason internally and write only the concise final analysis.",
     "",
-    languageRule(sourceContent),
+    languageRule(sourceContent, configuredLanguage),
     "",
     "Your analysis should cover:",
     ...ANALYSIS_OUTPUT_LIMITS,
@@ -2525,6 +2615,7 @@ export function buildGenerationPrompt(
   overview?: string,
   sourceContent: string = "",
   sourceSummaryPath?: string,
+  configuredLanguage?: string,
 ): string {
   // Use original filename (without extension) as the source summary page name
   const sourceBaseName = sourceFileName.replace(/\.[^.]+$/, "")
@@ -2535,7 +2626,7 @@ export function buildGenerationPrompt(
     "You are a wiki maintainer. Based on the analysis provided, generate wiki files.",
     "Do not output chain-of-thought, hidden reasoning, or explanatory preamble. Reason internally and output only the requested FILE/REVIEW blocks.",
     "",
-    languageRule(sourceContent),
+    languageRule(sourceContent, configuredLanguage),
     "",
     `## IMPORTANT: Source File`,
     `The original source file is: **${sourceFileName}**`,
@@ -2688,7 +2779,7 @@ export function buildGenerationPrompt(
     // drift back to their training-data language for individual pages.
     "---",
     "",
-    languageRule(sourceContent),
+    languageRule(sourceContent, configuredLanguage),
   ].filter(Boolean).join("\n")
 }
 
@@ -2700,6 +2791,7 @@ export function buildReviewSuggestionPrompt(
   sourceContext: string,
   generation: string,
   maxContextSize: number | undefined,
+  configuredLanguage?: string,
 ): string {
   const { maxCtx } = computeContextBudget(maxContextSize)
   const sectionCap = Math.max(4_000, Math.floor(maxCtx * 0.15))
@@ -2708,7 +2800,7 @@ export function buildReviewSuggestionPrompt(
     "You are identifying high-value follow-up research items for a personal wiki.",
     "Do not output chain-of-thought, hidden reasoning, or explanatory preamble.",
     "",
-    languageRule(sourceContext),
+    languageRule(sourceContext, configuredLanguage),
     "",
     "Your job is NOT to generate wiki pages. The wiki page generation already happened.",
     "Output only REVIEW blocks for unresolved knowledge gaps that deserve human attention or Deep Research.",
@@ -2758,6 +2850,7 @@ type TruncatedFileRepairContext = {
   readonly analysis: string
   readonly sourceContext: string
   readonly maxContextSize: number | undefined
+  readonly outputLanguage?: string
 }
 
 function buildTruncatedFileRepairPrompt(
@@ -2765,7 +2858,7 @@ function buildTruncatedFileRepairPrompt(
   sourceIdentity: string,
   context: TruncatedFileRepairContext,
 ): string {
-  const { schema, purpose, analysis, sourceContext, maxContextSize } = context
+  const { schema, purpose, analysis, sourceContext, maxContextSize, outputLanguage } = context
   const { maxCtx } = computeContextBudget(maxContextSize)
   const sectionCap = Math.max(4_000, Math.floor(maxCtx * 0.12))
   return [
@@ -2774,7 +2867,7 @@ function buildTruncatedFileRepairPrompt(
     "Every block must end with `---END FILE---`. Do not output a preamble, REVIEW blocks, or trailing commentary.",
     "Preserve the requested paths exactly and include the source identity in each page's frontmatter `sources` field.",
     "",
-    languageRule(sourceContext),
+    languageRule(sourceContext, outputLanguage),
     "",
     "## Requested paths",
     ...paths.map((path) => `- ${path}`),
@@ -3200,6 +3293,7 @@ export function buildChunkAnalysisSystemPrompt(
   schema: string,
   index: string,
   sourceContent: string,
+  configuredLanguage?: string,
 ): string {
   return [
     "You are analyzing a long source document for a personal wiki.",
@@ -3207,7 +3301,7 @@ export function buildChunkAnalysisSystemPrompt(
     "Analyze only the current MAIN CHUNK. Use overlap and digest for context only.",
     "Keep stable names consistent with the existing wiki and prior digest.",
     "",
-    languageRule(sourceContent),
+    languageRule(sourceContent, configuredLanguage),
     "",
     "Output exactly two markdown sections:",
     "HARD OUTPUT LIMITS: each section must stay within 60 lines; list at most 25 entities and 25 concepts; never use a table for entity enumeration.",
@@ -3272,6 +3366,7 @@ async function analyzeLongSourceInChunks(
   sourceBudget: number,
   activityId: string,
   signal?: AbortSignal,
+  configuredLanguage?: string,
 ): Promise<LongSourcePlan> {
   const targetChars = clampNumber(Math.floor(sourceBudget * 0.55), LONG_SOURCE_CHUNK_MIN, LONG_SOURCE_CHUNK_MAX)
   const overlapChars = clampNumber(Math.floor(targetChars * 0.08), 800, 3_000)
@@ -3280,8 +3375,12 @@ async function analyzeLongSourceInChunks(
     return { chunked: false, analysis: "", sourceContext: sourceContent }
   }
 
-  const activity = useActivityStore.getState()
-  const systemPrompt = buildChunkAnalysisSystemPrompt(purpose, schema, index, sourceContent)
+  const updateChunkActivity = (
+    patch: Parameters<ReturnType<typeof useActivityStore.getState>["updateItem"]>[1],
+  ) => {
+    if (activityId) useActivityStore.getState().updateItem(activityId, patch)
+  }
+  const systemPrompt = buildChunkAnalysisSystemPrompt(purpose, schema, index, sourceContent, configuredLanguage)
   const sourceHash = hashTextHex(sourceContent)
   const checkpointPath = longSourceCheckpointPath(projectPath, sourceSummarySlug, sourceHash)
   const checkpointParams = {
@@ -3299,7 +3398,7 @@ async function analyzeLongSourceInChunks(
   let completedThrough = checkpoint?.completedThrough ?? 0
 
   if (completedThrough > 0) {
-    activity.updateItem(activityId, {
+    updateChunkActivity({
       detail: `Resuming long source analysis from chunk ${completedThrough + 1}/${chunks.length}...`,
     })
   }
@@ -3308,7 +3407,7 @@ async function analyzeLongSourceInChunks(
   for (const chunk of chunks) {
     if (chunk.index <= completedThrough) continue
     throwIfIngestAborted(signal, activityId)
-    activity.updateItem(activityId, {
+    updateChunkActivity({
       detail: `Analyzing long source chunk ${chunk.index}/${chunk.total}...`,
     })
 
@@ -3334,7 +3433,7 @@ async function analyzeLongSourceInChunks(
         onDone: (completion) => { analysisTruncated = completion?.truncated === true },
         onError: (err) => {
           hadError = true
-          activity.updateItem(activityId, { status: "error", detail: `Chunk analysis failed: ${err.message}` })
+          updateChunkActivity({ status: "error", detail: `Chunk analysis failed: ${err.message}` })
         },
       },
       signal,
@@ -3347,7 +3446,7 @@ async function analyzeLongSourceInChunks(
       const message =
         `Chunk ${chunk.index}/${chunk.total} analysis was truncated after reaching the ` +
         `${analysisRequest.maxTokens.toLocaleString()} token output limit; the saved checkpoint will be retried`
-      activity.updateItem(activityId, { status: "error", detail: message })
+      updateChunkActivity({ status: "error", detail: message })
       throw new Error(message)
     }
 

@@ -8,8 +8,11 @@ import { getLanguagePromptName } from "./language-metadata"
  * If user has explicitly set an outputLanguage, use it.
  * Otherwise (auto), fall back to detecting the language from the given text.
  */
-export function getOutputLanguage(fallbackText: string = ""): string {
-  const configured = useWikiStore.getState().outputLanguage
+export function getOutputLanguage(
+  fallbackText: string = "",
+  configuredLanguage?: string,
+): string {
+  const configured = configuredLanguage ?? useWikiStore.getState().outputLanguage
   if (configured && configured !== "auto") {
     return configured
   }
@@ -19,8 +22,11 @@ export function getOutputLanguage(fallbackText: string = ""): string {
 /**
  * Build a strong language directive to inject into system prompts.
  */
-export function buildLanguageDirective(fallbackText: string = ""): string {
-  const lang = getOutputLanguage(fallbackText)
+export function buildLanguageDirective(
+  fallbackText: string = "",
+  configuredLanguage?: string,
+): string {
+  const lang = getOutputLanguage(fallbackText, configuredLanguage)
   const promptLang = getLanguagePromptName(lang)
   return [
     `## ⚠️ MANDATORY OUTPUT LANGUAGE: ${promptLang}`,
@@ -37,7 +43,10 @@ export function buildLanguageDirective(fallbackText: string = ""): string {
 /**
  * Short reminder version — for placing right before user's current message.
  */
-export function buildLanguageReminder(fallbackText: string = ""): string {
-  const lang = getOutputLanguage(fallbackText)
+export function buildLanguageReminder(
+  fallbackText: string = "",
+  configuredLanguage?: string,
+): string {
+  const lang = getOutputLanguage(fallbackText, configuredLanguage)
   return `REMINDER: Write prose in ${getLanguagePromptName(lang)}; preserve names, acronyms, identifiers, URLs, file names, and paper titles in their standard original form.`
 }

@@ -1249,6 +1249,14 @@ export async function restoreQueue(
       run.epoch = queueEpoch
       activeRuns.set(taskId, run)
     }
+    // Any task still marked "processing" without a live activeRun (e.g. a
+    // project switch happened while startBackgroundTask was awaiting disk save)
+    // must be reset to "pending" so the foreground queue picks it up immediately.
+    for (const task of queue) {
+      if (task.status === "processing" && !activeRuns.has(task.id)) {
+        task.status = "pending"
+      }
+    }
     commitCoordinator = promoted.commitCoordinator
     completedSinceIdle = promoted.completedSinceIdle
     notifyQueueListeners()
@@ -1382,7 +1390,7 @@ async function runTask(
       run.controller.signal,
       task.folderContext,
       trackWrittenFile,
-      { runCommit },
+      { runCommit, projectId },
     )
     const isForeground = currentProjectId === projectId && run.epoch === queueEpoch
     const bgBucket = !isForeground ? backgroundQueues.get(projectId) : undefined
@@ -1523,6 +1531,22 @@ async function startBackgroundTask(
     return false
   }
   task.error = null
+  task.status = "processing"
+  await saveBackgroundBucket(bucket)
+  if (
+    !backgroundMultiProjectEnabled ||
+    currentProjectId === bucket.projectId ||
+    bucket.paused ||
+    backgroundQueues.get(bucket.projectId) !== bucket
+  ) {
+    // Only revert when this bucket is still an active background bucket and
+    // was not promoted to foreground while awaiting persistence.
+    if (backgroundQueues.get(bucket.projectId) === bucket && !bucket.activeRuns.has(task.id)) {
+      task.status = "pending"
+      await saveBackgroundBucket(bucket)
+    }
+    return false
+  }
   const reservation = bucket.commitCoordinator.reserve()
   const run: ActiveIngestRun = {
     taskId: task.id,
@@ -1533,12 +1557,8 @@ async function startBackgroundTask(
     commitActive: false,
     completion: Promise.resolve(),
   }
-  task.status = "processing"
   bucket.activeRuns.set(task.id, run)
-  await saveBackgroundBucket(bucket)
-  if (!backgroundMultiProjectEnabled || currentProjectId === bucket.projectId) {
-    return false
-  }
+  notifyBackgroundSummaryListeners()
   console.log(`[Ingest Queue:BG] Processing (${bucket.projectId}): ${task.sourcePath}`)
   const orderedCommit: typeof reservation.runCommit = (operation) =>
     reservation.runCommit(async () => {

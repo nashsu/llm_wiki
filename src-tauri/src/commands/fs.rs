@@ -1399,14 +1399,16 @@ pub async fn apply_text_selection_edit(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_guarded("apply_text_selection_edit", || {
-            apply_text_selection_edit_inner(
+            let result = apply_text_selection_edit_inner(
                 &project_path,
                 &file_path,
                 &prefix,
                 &selected_text,
                 &suffix,
                 &replacement,
-            )
+            )?;
+            crate::commands::search_index::invalidate_project_index_for_path(Path::new(&file_path));
+            Ok(result)
         })
     })
     .await
@@ -1547,7 +1549,11 @@ pub async fn create_missing_wiki_page(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_guarded("create_missing_wiki_page", || {
-            create_missing_wiki_page_inner(&project_path, &title, content.as_deref())
+            let created = create_missing_wiki_page_inner(&project_path, &title, content.as_deref())?;
+            crate::commands::search_index::invalidate_project_index_for_path(
+                &Path::new(&project_path).join(&created),
+            );
+            Ok(created)
         })
     })
     .await
@@ -1671,6 +1677,7 @@ pub async fn copy_file(source: String, destination: String) -> Result<(), String
             fs::copy(&source, &destination)
                 .map_err(|e| format!("Failed to copy '{}' to '{}': {}", source, destination, e))?;
             file_sync::mark_app_write_path(dest);
+            crate::commands::search_index::invalidate_project_index_for_path(dest);
             Ok(())
         })
     })
@@ -1728,6 +1735,7 @@ pub async fn copy_directory(source: String, destination: String) -> Result<Vec<S
             }
 
             copy_recursive(src, dest, &mut copied_files)?;
+            crate::commands::search_index::invalidate_project_index_for_path(dest);
             Ok(copied_files)
         })
     })

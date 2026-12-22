@@ -425,6 +425,7 @@ pub async fn restore_file_history(
                 prune_history_store(&root, &store_path);
             }
             fs::write(&file, &entry.content).map_err(|e| e.to_string())?;
+            crate::commands::search_index::invalidate_project_index_for_path(&file);
             entry.content
         };
         Ok(content)

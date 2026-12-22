@@ -297,44 +297,50 @@ pub async fn search_project_inner(
         tokens
     };
     let query_phrase = trim_query_punctuation(&query.to_lowercase());
-    let mut results = Vec::new();
-    let snapshot = search_index::sync_and_query_candidates(
-        &project_path,
-        &query,
-        &effective_tokens,
-        limit.max(60),
-    )?;
+    let pp_blocking = project_path.clone();
+    let query_blocking = query.clone();
+    let tokens_blocking = effective_tokens.clone();
+    let phrase_blocking = query_phrase.clone();
+    let (snapshot, mut results) = tokio::task::spawn_blocking(move || {
+        let snapshot = search_index::sync_and_query_candidates(
+            &pp_blocking,
+            &query_blocking,
+            &tokens_blocking,
+            limit.max(60),
+        )?;
+        let candidate_paths: Vec<String> =
+            if snapshot.candidates.is_empty() && snapshot.maps.pages.len() <= 200 {
+                snapshot.maps.pages.keys().cloned().collect()
+            } else {
+                snapshot.candidates.clone()
+            };
+        let mut results = Vec::new();
+        for norm_path in candidate_paths {
+            let Some(meta) = snapshot.maps.pages.get(&norm_path) else {
+                continue;
+            };
+            let Ok(content) = fs::read_to_string(&meta.abs_path) else {
+                continue;
+            };
+            if let Some(hit) = score_file(
+                &pp_blocking,
+                &meta.abs_path,
+                &content,
+                &tokens_blocking,
+                &phrase_blocking,
+                &query_blocking,
+                include_content,
+            ) {
+                results.push(hit);
+            }
+        }
+        Ok::<_, String>((snapshot, results))
+    })
+    .await
+    .map_err(|e| format!("search_project worker join error: {e}"))??;
     let maps = snapshot.maps;
     let page_paths_by_vector_id = &maps.page_paths_by_vector_id;
     let legacy_page_paths = &maps.legacy_page_paths;
-
-    // Only read candidate files recalled by Tantivy (avoiding full-disk reads).
-    // For small vaults where a substring query found zero inverted-index hits,
-    // fall back to checking remaining pages so edge-case substring matches still work.
-    let candidate_paths: Vec<String> = if snapshot.candidates.is_empty() && maps.pages.len() <= 200 {
-        maps.pages.keys().cloned().collect()
-    } else {
-        snapshot.candidates
-    };
-    for norm_path in candidate_paths {
-        let Some(meta) = maps.pages.get(&norm_path) else {
-            continue;
-        };
-        let Ok(content) = fs::read_to_string(&meta.abs_path) else {
-            continue;
-        };
-        if let Some(hit) = score_file(
-            &project_path,
-            &meta.abs_path,
-            &content,
-            &effective_tokens,
-            &query_phrase,
-            &query,
-            include_content,
-        ) {
-            results.push(hit);
-        }
-    }
 
     let mut token_sorted = (0..results.len()).collect::<Vec<_>>();
     token_sorted.sort_by(|a, b| {

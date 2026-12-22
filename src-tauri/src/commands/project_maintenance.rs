@@ -348,6 +348,7 @@ fn rebuild_wiki_index_inner(project_path: String) -> Result<RebuildIndexResult, 
         fs::remove_file(&index_path).map_err(|e| e.to_string())?;
     }
     fs::rename(&temporary_path, &index_path).map_err(|e| e.to_string())?;
+    crate::commands::search_index::invalidate_project_index_for_path(&index_path);
     Ok(RebuildIndexResult {
         pages: count,
         groups: groups.len(),

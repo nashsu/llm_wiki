@@ -551,7 +551,7 @@ export function SettingsView() {
             console.error("Failed to start project file sync:", err)
           )
         } else {
-          await stopProjectFileSync()
+          await stopProjectFileSync({ stopActiveWatcher: true })
         }
         if (draft.sourceWatchAllProjects) {
           startAllProjectFileSync(project)
