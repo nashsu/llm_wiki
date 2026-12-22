@@ -718,8 +718,13 @@ function localMineruBackendForVersion(
   return backend
 }
 
-function localMineruV1Tier(effort: MineruConfig["localEffort"]): string {
-  if (effort === "high") return "advanced"
+function localMineruV1Tier(config: Pick<MineruConfig, "localTier" | "localEffort">): string {
+  const tier = config.localTier?.trim().toLowerCase()
+  if (tier === "flash" || tier === "basic" || tier === "standard" || tier === "advanced") {
+    return tier
+  }
+  if (config.localEffort === "high") return "advanced"
+  if (config.localEffort === "low") return "basic"
   return "standard"
 }
 
@@ -813,7 +818,7 @@ async function parseWithLocalMineruV1(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       files: [{ source: { type: "file_id", file_id: fileId } }],
-      tier: localMineruV1Tier(config.localEffort),
+      tier: localMineruV1Tier(config),
       output_formats: ["zip"],
     }),
   }))

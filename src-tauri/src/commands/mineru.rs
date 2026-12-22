@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -179,13 +179,15 @@ fn effective_v1_tier(config: &MineruRustConfig) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return match tier.to_ascii_lowercase().as_str() {
-            "auto" => None,
-            "flash" | "basic" | "standard" | "advanced" => Some(tier.to_ascii_lowercase()),
-            _ => None,
-        };
+        match tier.to_ascii_lowercase().as_str() {
+            "flash" | "basic" | "standard" | "advanced" => return Some(tier.to_ascii_lowercase()),
+            "auto" => {}
+            _ => return None,
+        }
     }
-    // Backward-compatible mapping when user only set legacy local_effort.
+    // Map effort when local_tier is unset or "auto" so selecting High accuracy
+    // in Settings actually uses MinerU 4.x "advanced" instead of silently
+    // falling back to server default "standard".
     match config.local_effort.as_deref() {
         Some("high") => Some("advanced".to_string()),
         Some("low") => Some("basic".to_string()),
@@ -2125,6 +2127,7 @@ pub async fn mineru_test_connection(config: MineruRustConfig) -> Result<String, 
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use zip::write::SimpleFileOptions;
 
     #[test]
@@ -2227,10 +2230,28 @@ mod tests {
 
         let auto_cfg = MineruRustConfig {
             local_tier: Some("auto".into()),
-            ..cfg
+            ..cfg.clone()
         };
         let auto_body = build_v1_tasks_create_body(&auto_cfg, "datasheet.pdf", 4096, "deadbeef");
         assert!(auto_body.get("tier").is_none());
+
+        let auto_high_cfg = MineruRustConfig {
+            local_tier: Some("auto".into()),
+            local_effort: Some("high".into()),
+            ..cfg.clone()
+        };
+        let auto_high_body =
+            build_v1_tasks_create_body(&auto_high_cfg, "datasheet.pdf", 4096, "deadbeef");
+        assert_eq!(auto_high_body["tier"], "advanced");
+
+        let auto_low_cfg = MineruRustConfig {
+            local_tier: Some("auto".into()),
+            local_effort: Some("low".into()),
+            ..cfg
+        };
+        let auto_low_body =
+            build_v1_tasks_create_body(&auto_low_cfg, "datasheet.pdf", 4096, "deadbeef");
+        assert_eq!(auto_low_body["tier"], "basic");
     }
 
     #[test]

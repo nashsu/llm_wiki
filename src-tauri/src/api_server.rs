@@ -2084,14 +2084,18 @@ pub(crate) fn mcp_search_project(app: &AppHandle, project_id: &str, body: &str) 
 
 const CROSS_PROJECT_RRF_K: f64 = 60.0;
 
-fn compute_cross_project_fusion_score(rank_zero_based: usize, raw_score: f64, project_max_score: f64) -> f64 {
+fn compute_cross_project_fusion_score(
+    rank_zero_based: usize,
+    raw_score: f64,
+    scale_max_score: f64,
+) -> f64 {
     let rank_rrf = 1.0 / (CROSS_PROJECT_RRF_K + (rank_zero_based + 1) as f64);
-    let local_norm = if project_max_score > 0.0 && raw_score.is_finite() {
-        (raw_score / project_max_score).clamp(0.0, 1.0)
+    let scale_norm = if scale_max_score > 0.0 && raw_score.is_finite() {
+        (raw_score / scale_max_score).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    rank_rrf * (0.5 + 0.5 * local_norm)
+    rank_rrf * (0.25 + 0.75 * scale_norm)
 }
 
 pub(crate) fn mcp_search_all_projects(
@@ -2122,9 +2126,11 @@ pub(crate) fn mcp_search_all_projects(
             Ok(embedding) => embedding,
             Err(_) => None,
         };
-    let mut combined: Vec<(f64, Value)> = Vec::new();
     let mut project_modes = serde_json::Map::new();
     let per_project_k = top_k.clamp(1, MAX_SEARCH_RESULTS);
+    let mut project_searches = Vec::new();
+    let mut max_rrf_score = 0.0_f64;
+    let mut max_lexical_score = 0.0_f64;
     for project in &projects {
         if let Ok(search) = tauri::async_runtime::block_on(commands::search::search_project_inner(
             project.path.clone(),
@@ -2134,34 +2140,52 @@ pub(crate) fn mcp_search_all_projects(
             query_embedding.clone(),
         )) {
             project_modes.insert(project.id.clone(), json!(search.mode));
-            let max_score = search
+            let local_max = search
                 .results
                 .iter()
                 .map(|h| h.score)
                 .filter(|s| s.is_finite() && *s > 0.0)
                 .fold(0.0_f64, f64::max);
-            for (rank, hit) in search.results.into_iter().enumerate() {
-                let raw_score = hit.score;
-                let fusion_score = compute_cross_project_fusion_score(rank, raw_score, max_score);
-                let mut item = serde_json::to_value(&hit).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("score".to_string(), json!(fusion_score));
-                    obj.insert("projectRawScore".to_string(), json!(raw_score));
-                    obj.insert("searchMode".to_string(), json!(search.mode));
-                    obj.insert("projectId".to_string(), json!(project.id));
-                    obj.insert("projectName".to_string(), json!(project.name));
-                    obj.insert("projectPath".to_string(), json!(project.path));
-                }
-                combined.push((fusion_score, item));
+            if search.vector_hits > 0 {
+                max_rrf_score = max_rrf_score.max(local_max);
+            } else {
+                max_lexical_score = max_lexical_score.max(local_max);
             }
+            project_searches.push((project, search));
+        }
+    }
+
+    let mut combined: Vec<(f64, f64, String, Value)> = Vec::new();
+    for (project, search) in project_searches {
+        let scale_max = if search.vector_hits > 0 {
+            max_rrf_score
+        } else {
+            max_lexical_score
+        };
+        for (rank, hit) in search.results.into_iter().enumerate() {
+            let raw_score = if hit.score.is_finite() { hit.score } else { 0.0 };
+            let fusion_score = compute_cross_project_fusion_score(rank, raw_score, scale_max);
+            let path_key = hit.path.clone();
+            let mut item = serde_json::to_value(&hit).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("score".to_string(), json!(fusion_score));
+                obj.insert("projectRawScore".to_string(), json!(raw_score));
+                obj.insert("searchMode".to_string(), json!(search.mode));
+                obj.insert("projectId".to_string(), json!(project.id));
+                obj.insert("projectName".to_string(), json!(project.name));
+                obj.insert("projectPath".to_string(), json!(project.path));
+            }
+            combined.push((fusion_score, raw_score, path_key, item));
         }
     }
     combined.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.2.cmp(&b.2))
     });
     combined.truncate(top_k.clamp(1, MAX_SEARCH_RESULTS));
-    let results: Vec<Value> = combined.into_iter().map(|(_, v)| v).collect();
+    let results: Vec<Value> = combined.into_iter().map(|(_, _, _, v)| v).collect();
     ok(json!({
         "ok": true,
         "query": query,
@@ -4458,6 +4482,26 @@ mod tests {
         assert!(
             vault_a_rank1 > vault_b_weak_rank2,
             "hybrid RRF rank-1 ({vault_a_rank1}) must outrank keyword-only weak rank-2 ({vault_b_weak_rank2})"
+        );
+    }
+
+    #[test]
+    fn cross_project_fusion_same_scale_outranks_weak_unrelated_vault() {
+        // Both vaults share the lexical scale (vector_hits == 0); global scale max is 456.0.
+        // An exact chip match in Vault B (456.0 rank #1 and 256.0 rank #2) must outrank
+        // a weak unrelated #1 hit in Vault A (81.0).
+        let scale_max = 456.0;
+        let vault_a_weak_rank1 = compute_cross_project_fusion_score(0, 81.0, scale_max);
+        let vault_b_exact_rank1 = compute_cross_project_fusion_score(0, 456.0, scale_max);
+        let vault_b_strong_rank2 = compute_cross_project_fusion_score(1, 256.0, scale_max);
+
+        assert!(
+            vault_b_exact_rank1 > vault_a_weak_rank1,
+            "exact match ({vault_b_exact_rank1}) must outrank weak unrelated #1 ({vault_a_weak_rank1})"
+        );
+        assert!(
+            vault_b_strong_rank2 > vault_a_weak_rank1,
+            "strong rank-2 ({vault_b_strong_rank2}) must outrank weak unrelated #1 ({vault_a_weak_rank1})"
         );
     }
 }

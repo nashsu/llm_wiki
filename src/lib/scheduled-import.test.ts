@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
   readFile: vi.fn(),
   writeFileAtomic: vi.fn(),
   enqueueSourceIngest: vi.fn(),
-  deleteSourceFile: vi.fn(),
+  deleteSourceFiles: vi.fn(),
   discardTasksForSources: vi.fn(),
   isIngestableSourcePath: vi.fn(),
   loadScheduledImportConfig: vi.fn(),
@@ -36,7 +36,7 @@ vi.mock("@/commands/fs", () => ({
 }))
 
 vi.mock("@/lib/source-lifecycle", () => ({
-  deleteSourceFile: mocks.deleteSourceFile,
+  deleteSourceFiles: mocks.deleteSourceFiles,
   enqueueSourceIngest: mocks.enqueueSourceIngest,
   folderContextForSourcePath: mocks.folderContextForSourcePath,
   isIngestableSourcePath: mocks.isIngestableSourcePath,
@@ -260,9 +260,10 @@ describe("scanAndImport failure handling", () => {
     mocks.getFileModifiedTime.mockResolvedValue(1111)
     mocks.getFileMd5.mockResolvedValue("md5-new")
     mocks.copyFile.mockResolvedValue(undefined)
-    mocks.deleteSourceFile.mockResolvedValue({
+    mocks.deleteSourceFiles.mockResolvedValue({
       deletedWikiPaths: [],
       rewrittenSourcePages: 0,
+      skippedPages: 0,
     })
     mocks.discardTasksForSources.mockResolvedValue(0)
     mocks.preprocessFile.mockResolvedValue("")
@@ -445,7 +446,7 @@ describe("scanAndImport failure handling", () => {
 
     const mirror = "/Users/me/wiki-project/raw/sources/scheduled-import/old.pdf"
     expect(mocks.discardTasksForSources).toHaveBeenCalledWith([mirror])
-    expect(mocks.deleteSourceFile).toHaveBeenCalledWith(project.path, mirror, {
+    expect(mocks.deleteSourceFiles).toHaveBeenCalledWith(project.path, [mirror], {
       fileAlreadyDeleted: false,
       logReason: "scheduled import source removed or excluded",
     })
@@ -470,7 +471,7 @@ describe("scanAndImport failure handling", () => {
 
     await scanAndImport(project, "/Users/me/inbox")
 
-    expect(mocks.deleteSourceFile).not.toHaveBeenCalled()
+    expect(mocks.deleteSourceFiles).not.toHaveBeenCalled()
     expect(mocks.writeFileAtomic).toHaveBeenCalledWith(
       "/Users/me/wiki-project/.llm-wiki/scheduled-import-db.json",
       expect.stringContaining('"/Users/me/inbox/paper.pdf": "old-md5"'),
@@ -494,9 +495,9 @@ describe("scanAndImport failure handling", () => {
 
     await scanAndImport(project, "/Users/me/inbox")
 
-    expect(mocks.deleteSourceFile).toHaveBeenCalledWith(
+    expect(mocks.deleteSourceFiles).toHaveBeenCalledWith(
       project.path,
-      "/Users/me/wiki-project/raw/sources/scheduled-import/settings.json",
+      ["/Users/me/wiki-project/raw/sources/scheduled-import/settings.json"],
       expect.any(Object),
     )
   })
@@ -537,13 +538,79 @@ describe("scanAndImport failure handling", () => {
 
     const mirror = "/Users/me/wiki-project/raw/sources/scheduled-import/archive/old.pdf"
     expect(mocks.discardTasksForSources).toHaveBeenCalledWith([mirror])
-    expect(mocks.deleteSourceFile).toHaveBeenCalledWith(
+    expect(mocks.deleteSourceFiles).toHaveBeenCalledWith(
       project.path,
-      mirror,
+      [mirror],
       expect.objectContaining({
         logReason: "scheduled import source removed or excluded",
       }),
     )
+  })
+
+  it("batches multiple removed sources into a single deleteSourceFiles call", async () => {
+    mocks.fileExists.mockResolvedValue(true)
+    mocks.readFile.mockResolvedValue(JSON.stringify({
+      version: 1,
+      directories: {
+        "/Users/me/inbox": {
+          files: {
+            "/Users/me/inbox/dir/a.pdf": "md5-a",
+            "/Users/me/inbox/dir/b.pdf": "md5-b",
+            "/Users/me/inbox/dir/c.pdf": "md5-c",
+          },
+          lastScan: 123,
+        },
+      },
+    }))
+    mocks.listDirectory.mockResolvedValue([])
+
+    await scanAndImport(project, "/Users/me/inbox")
+
+    expect(mocks.deleteSourceFiles).toHaveBeenCalledTimes(1)
+    expect(mocks.deleteSourceFiles).toHaveBeenCalledWith(
+      project.path,
+      [
+        "/Users/me/wiki-project/raw/sources/scheduled-import/dir/a.pdf",
+        "/Users/me/wiki-project/raw/sources/scheduled-import/dir/b.pdf",
+        "/Users/me/wiki-project/raw/sources/scheduled-import/dir/c.pdf",
+      ],
+      {
+        fileAlreadyDeleted: false,
+        logReason: "scheduled import source removed or excluded",
+      },
+    )
+  })
+
+  it("falls back per-file on batch delete failure and preserves only the failing record", async () => {
+    mocks.fileExists.mockResolvedValue(true)
+    mocks.readFile.mockResolvedValue(JSON.stringify({
+      version: 1,
+      directories: {
+        "/Users/me/inbox": {
+          files: {
+            "/Users/me/inbox/ok.pdf": "md5-ok",
+            "/Users/me/inbox/bad.pdf": "md5-bad",
+          },
+          lastScan: 123,
+        },
+      },
+    }))
+    mocks.listDirectory.mockResolvedValue([])
+    mocks.deleteSourceFiles.mockImplementation(async (_pp: string, paths: string[]) => {
+      if (paths.length > 1 || paths[0].endsWith("bad.pdf")) {
+        throw new Error("permission denied")
+      }
+      return { deletedWikiPaths: [], rewrittenSourcePages: 0, skippedPages: 0 }
+    })
+
+    await scanAndImport(project, "/Users/me/inbox")
+
+    expect(mocks.deleteSourceFiles).toHaveBeenCalledTimes(3)
+    const savedCall = mocks.writeFileAtomic.mock.calls.find(
+      (call) => call[0] === "/Users/me/wiki-project/.llm-wiki/scheduled-import-db.json",
+    )
+    expect(savedCall?.[1]).toContain('"/Users/me/inbox/bad.pdf": "md5-bad"')
+    expect(savedCall?.[1]).not.toContain('"/Users/me/inbox/ok.pdf"')
   })
 
   it("applies an inactive project's persisted source-watch exclusions", async () => {
@@ -628,9 +695,10 @@ describe("scanAndImport stat-cache fast path", () => {
     mocks.getFileModifiedTime.mockResolvedValue(1111)
     mocks.getFileMd5.mockResolvedValue("md5-new")
     mocks.copyFile.mockResolvedValue(undefined)
-    mocks.deleteSourceFile.mockResolvedValue({
+    mocks.deleteSourceFiles.mockResolvedValue({
       deletedWikiPaths: [],
       rewrittenSourcePages: 0,
+      skippedPages: 0,
     })
     mocks.discardTasksForSources.mockResolvedValue(0)
     mocks.preprocessFile.mockResolvedValue("")

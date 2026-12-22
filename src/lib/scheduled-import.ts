@@ -23,7 +23,7 @@ import {
   normalizeSourceWatchConfig,
 } from "@/lib/source-watch-config"
 import {
-  deleteSourceFile,
+  deleteSourceFiles,
   enqueueSourceIngest,
   folderContextForSourcePath,
   isIngestableSourcePath,
@@ -338,23 +338,69 @@ async function cleanupRemovedScheduledImports(
   }))
   await discardTasksForSources(destinations.map((entry) => entry.path))
 
-  let changed = false
+  const existingDestinations: typeof destinations = []
+  const alreadyDeletedDestinations: typeof destinations = []
   for (const destination of destinations) {
     try {
-      const exists = await fileExists(destination.path)
-      await deleteSourceFile(project.path, destination.path, {
-        fileAlreadyDeleted: !exists,
-        logReason: "scheduled import source removed or excluded",
-      })
-      changed = true
+      if (await fileExists(destination.path)) {
+        existingDestinations.push(destination)
+      } else {
+        alreadyDeletedDestinations.push(destination)
+      }
     } catch (err) {
-      // Preserve the old record so a later scan retries cleanup rather than
-      // silently forgetting a stale mirror or its generated wiki pages.
       nextDb.files[destination.key] = db.files[destination.key]
       console.warn(
-        `[scheduled-import] failed to clean removed source ${destination.path}:`,
+        `[scheduled-import] failed to check removed source ${destination.path}:`,
         err,
       )
+    }
+  }
+
+  let changed = false
+  const groups: Array<{ entries: typeof destinations; fileAlreadyDeleted: boolean }> = [
+    { entries: existingDestinations, fileAlreadyDeleted: false },
+    { entries: alreadyDeletedDestinations, fileAlreadyDeleted: true },
+  ]
+  for (const group of groups) {
+    if (group.entries.length === 0) continue
+    try {
+      await deleteSourceFiles(
+        project.path,
+        group.entries.map((entry) => entry.path),
+        {
+          fileAlreadyDeleted: group.fileAlreadyDeleted,
+          logReason: "scheduled import source removed or excluded",
+        },
+      )
+      changed = true
+    } catch (batchErr) {
+      if (group.entries.length === 1) {
+        const only = group.entries[0]
+        nextDb.files[only.key] = db.files[only.key]
+        console.warn(
+          `[scheduled-import] failed to clean removed source ${only.path}:`,
+          batchErr,
+        )
+        continue
+      }
+      // Fall back to per-file cleanup when a batch fails so unaffected sources
+      // still clean up and only genuinely failing records stay in nextDb.files.
+      for (const destination of group.entries) {
+        try {
+          const exists = await fileExists(destination.path)
+          await deleteSourceFiles(project.path, [destination.path], {
+            fileAlreadyDeleted: !exists,
+            logReason: "scheduled import source removed or excluded",
+          })
+          changed = true
+        } catch (err) {
+          nextDb.files[destination.key] = db.files[destination.key]
+          console.warn(
+            `[scheduled-import] failed to clean removed source ${destination.path}:`,
+            err,
+          )
+        }
+      }
     }
   }
   return changed
