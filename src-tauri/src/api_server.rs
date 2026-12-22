@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Manager};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use uuid::Uuid;
+#[cfg(test)]
 use walkdir::WalkDir;
 
 use crate::cors::{local_cors_headers, request_origin};
@@ -29,7 +30,7 @@ const MAX_CHAT_BODY_BYTES: usize = 40 * 1024 * 1024;
 const MAX_PAGE_WRITE_BODY_BYTES: usize = 6 * 2 * 1024 * 1024 + 16 * 1024;
 const MAX_FILE_CONTENT_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_FILES: usize = 2_000;
-const HARD_MAX_FILES: usize = 10_000;
+const HARD_MAX_FILES: usize = 100_000;
 const DEFAULT_MAX_REVIEWS: usize = 200;
 const HARD_MAX_REVIEWS: usize = 1_000;
 const MAX_SEARCH_RESULTS: usize = 50;
@@ -43,7 +44,7 @@ const MAX_IN_FLIGHT_CHAT_STREAMS: usize = 8;
 const MAX_IN_FLIGHT_PAGE_EMBEDS: usize = 4;
 const SSE_QUEUE_CAPACITY: usize = 64;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const GRAPH_CACHE_TTL: Duration = Duration::from_secs(5);
+const GRAPH_CACHE_TTL: Duration = Duration::from_secs(30);
 const GRAPH_CACHE_MAX_PROJECTS: usize = 8;
 
 /// API status: 0=starting, 1=running, 2=port_conflict, 3=error
@@ -938,15 +939,16 @@ fn handle_files(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
         _ => return err(400, "root must be wiki, sources, or all"),
     };
     if rel.is_empty() {
-        return match list_public_roots(&project.path, recursive, max_files) {
+        let mut truncated = false;
+        return match list_public_roots(&project.path, recursive, max_files, &mut truncated) {
             Ok(files) => ok(json!({
                 "ok": true,
                 "projectId": project.id,
                 "root": "all",
                 "files": files,
-                "truncated": false,
+                "truncated": truncated,
             })),
-            Err(e) => err(if e.contains("exceeds") { 413 } else { 500 }, e),
+            Err(e) => err(500, e),
         };
     }
     let dir = match safe_join(&project.path, rel) {
@@ -954,15 +956,16 @@ fn handle_files(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
         Err(e) => return err(400, e),
     };
     let mut count = 0;
-    match list_tree(&project.path, &dir, recursive, max_files, &mut count) {
+    let mut truncated = false;
+    match list_tree(&project.path, &dir, recursive, max_files, &mut count, &mut truncated) {
         Ok(files) => ok(json!({
             "ok": true,
             "projectId": project.id,
             "root": rel,
             "files": files,
-            "truncated": false,
+            "truncated": truncated,
         })),
-        Err(e) => err(if e.contains("exceeds") { 413 } else { 500 }, e),
+        Err(e) => err(500, e),
     }
 }
 
@@ -1089,10 +1092,14 @@ fn list_public_roots(
     project_path: &str,
     recursive: bool,
     max_files: usize,
+    truncated: &mut bool,
 ) -> Result<Vec<ApiFileNode>, String> {
     let mut count = 0;
     let mut roots = Vec::new();
     for rel in ["purpose.md", "schema.md", "wiki", "raw/sources"] {
+        if *truncated {
+            break;
+        }
         let path = safe_join(project_path, rel)?;
         if !path.exists() {
             continue;
@@ -1103,6 +1110,7 @@ fn list_public_roots(
             recursive,
             max_files,
             &mut count,
+            truncated,
             &mut roots,
         )?;
     }
@@ -1115,10 +1123,14 @@ fn list_tree(
     recursive: bool,
     max_files: usize,
     count: &mut usize,
+    truncated: &mut bool,
 ) -> Result<Vec<ApiFileNode>, String> {
     let mut out = Vec::new();
     let entries = fs::read_dir(path).map_err(|e| format!("Failed to list directory: {e}"))?;
     for entry in entries {
+        if *truncated {
+            break;
+        }
         let entry = entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
         push_file_node(
             project_path,
@@ -1126,6 +1138,7 @@ fn list_tree(
             recursive,
             max_files,
             count,
+            truncated,
             &mut out,
         )?;
     }
@@ -1139,6 +1152,7 @@ fn push_file_node(
     recursive: bool,
     max_files: usize,
     count: &mut usize,
+    truncated: &mut bool,
     out: &mut Vec<ApiFileNode>,
 ) -> Result<(), String> {
     let name = path
@@ -1154,13 +1168,14 @@ fn push_file_node(
     if file_type.is_symlink() {
         return Ok(());
     }
-    *count += 1;
-    if *count > max_files {
-        return Err(format!("File listing exceeds maxFiles limit ({max_files})"));
+    if *count >= max_files {
+        *truncated = true;
+        return Ok(());
     }
+    *count += 1;
     let is_dir = file_type.is_dir();
     let children = if recursive && is_dir {
-        Some(list_tree(project_path, path, true, max_files, count)?)
+        Some(list_tree(project_path, path, true, max_files, count, truncated)?)
     } else {
         None
     };
@@ -2743,7 +2758,14 @@ fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
         return Ok(entry);
     }
 
-    let (fingerprint, files) = graph_files(project_path)?;
+    let maps = commands::search_index::sync_and_get_cached_maps(project_path)?;
+    let mut hasher = DefaultHasher::new();
+    for (norm, meta) in &maps.pages {
+        norm.hash(&mut hasher);
+        meta.size.hash(&mut hasher);
+        meta.mtime_nanos.hash(&mut hasher);
+    }
+    let fingerprint = hasher.finish();
     let cached = cache.lock().ok().and_then(|cache| {
         cache
             .get(project_path)
@@ -2754,7 +2776,7 @@ fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
         return Ok(entry);
     }
 
-    let (nodes, edges) = build_graph_from_files(project_path, &files)?;
+    let (nodes, edges) = build_graph_from_cached_maps(&maps)?;
     let graph = Arc::new(CachedGraph {
         loaded_at: Instant::now(),
         fingerprint,
@@ -2777,6 +2799,87 @@ fn load_graph(project_path: &str) -> Result<Arc<CachedGraph>, String> {
     Ok(graph)
 }
 
+fn build_graph_from_cached_maps(
+    maps: &commands::search_index::CachedPageMaps,
+) -> Result<(Vec<ApiGraphNode>, Vec<ApiGraphEdge>), String> {
+    let mut stem_counts = HashMap::new();
+    for meta in maps.pages.values() {
+        if let Some(stem) = meta.stem.as_deref() {
+            *stem_counts.entry(stem.to_string()).or_insert(0usize) += 1;
+        }
+    }
+    let mut raw: BTreeMap<String, (String, String, String, Vec<String>)> = BTreeMap::new();
+    for meta in maps.pages.values() {
+        let stem = meta.stem.as_deref().unwrap_or("");
+        let relative_id = meta
+            .path
+            .strip_prefix("wiki/")
+            .unwrap_or(&meta.path)
+            .trim_end_matches(".md")
+            .trim_end_matches(".MD")
+            .to_string();
+        let id = if stem_counts.get(stem) == Some(&1) {
+            stem.to_string()
+        } else {
+            relative_id
+        };
+        if id.is_empty() {
+            continue;
+        }
+        raw.insert(
+            id,
+            (
+                meta.title.clone(),
+                meta.page_type.clone(),
+                meta.path.clone(),
+                meta.links.clone(),
+            ),
+        );
+    }
+    // Query pages are intermediate artifacts rather than graph nodes.
+    raw.retain(|_, (_, node_type, _, _)| node_type != "query");
+    let aliases = graph_aliases(&raw);
+    let mut link_count: BTreeMap<String, usize> = raw.keys().map(|id| (id.clone(), 0)).collect();
+    let mut seen = BTreeSet::new();
+    let mut edges = Vec::new();
+    for (source, (_, _, _, links)) in &raw {
+        for link in links {
+            let Some(target) = resolve_link(link, &aliases) else {
+                continue;
+            };
+            if &target == source {
+                continue;
+            }
+            let key = if source < &target {
+                format!("{source}::{target}")
+            } else {
+                format!("{target}::{source}")
+            };
+            if seen.insert(key) {
+                *link_count.entry(source.clone()).or_default() += 1;
+                *link_count.entry(target.clone()).or_default() += 1;
+                edges.push(ApiGraphEdge {
+                    source: source.clone(),
+                    target,
+                    weight: 1.0,
+                });
+            }
+        }
+    }
+    let nodes = raw
+        .into_iter()
+        .map(|(id, (label, node_type, path, _))| ApiGraphNode {
+            link_count: *link_count.get(&id).unwrap_or(&0),
+            id,
+            label,
+            node_type,
+            path,
+        })
+        .collect();
+    Ok((nodes, edges))
+}
+
+#[cfg(test)]
 fn graph_files(project_path: &str) -> Result<(u64, Vec<PathBuf>), String> {
     let wiki_root = Path::new(project_path).join("wiki");
     let mut files = Vec::new();
@@ -2810,6 +2913,7 @@ fn build_graph(project_path: &str) -> Result<(Vec<ApiGraphNode>, Vec<ApiGraphEdg
     build_graph_from_files(project_path, &files)
 }
 
+#[cfg(test)]
 fn build_graph_from_files(
     project_path: &str,
     files: &[PathBuf],
@@ -2895,6 +2999,7 @@ fn build_graph_from_files(
     Ok((nodes, edges))
 }
 
+#[cfg(test)]
 fn wiki_page_id(wiki_root: &Path, path: &Path) -> String {
     path.strip_prefix(wiki_root)
         .unwrap_or(path)
@@ -2980,6 +3085,7 @@ fn name_alias_keys(raw: &str) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 fn extract_type(content: &str) -> String {
     for line in content.lines() {
         if let Some(value) = line.trim().strip_prefix("type:") {

@@ -19,6 +19,38 @@ use uuid::Uuid;
 
 struct CloseBehaviorState(Mutex<String>);
 struct TrayAvailabilityState(Mutex<bool>);
+#[allow(dead_code)]
+struct SingleInstanceGuard(std::fs::File);
+
+#[cfg(unix)]
+fn acquire_single_instance_lock(lock_dir: &std::path::Path) -> Option<SingleInstanceGuard> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let _ = std::fs::create_dir_all(lock_dir);
+    let lock_path = lock_dir.join("llm-wiki.instance.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        return None;
+    }
+    let _ = std::io::Write::write_all(&mut &file, format!("{}\n", std::process::id()).as_bytes());
+    Some(SingleInstanceGuard(file))
+}
+
+#[cfg(not(unix))]
+fn acquire_single_instance_lock(_lock_dir: &std::path::Path) -> Option<SingleInstanceGuard> {
+    None
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -580,6 +612,20 @@ pub fn run() {
             // everything: LLM, embedding, update check, deep
             // research, captioning. See src-tauri/src/proxy.rs.
             if let Ok(dir) = app.path().app_data_dir() {
+                #[cfg(unix)]
+                {
+                    match acquire_single_instance_lock(&dir) {
+                        Some(guard) => {
+                            app.manage(guard);
+                        }
+                        None => {
+                            eprintln!(
+                                "[single-instance] another LLM Wiki instance is already running; exiting duplicate process"
+                            );
+                            std::process::exit(0);
+                        }
+                    }
+                }
                 let store_path = dir.join("app-state.json");
                 eprintln!("[proxy] reading from {}", store_path.display());
                 if let Some(cfg) = proxy::read_proxy_config_from_store(&store_path) {
@@ -655,6 +701,7 @@ pub fn run() {
             commands::project_maintenance::import_project_archive,
             commands::project_maintenance::rebuild_wiki_index,
             commands::search::search_project,
+            commands::search_index::list_wiki_page_metadata,
             commands::search::embedding_fetch,
             commands::search::embedding_fetch_batch,
             commands::search::get_page_links,

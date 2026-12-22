@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use tantivy::collector::TopDocs;
+use serde::Serialize;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
@@ -13,16 +14,25 @@ use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{doc, Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
 use walkdir::WalkDir;
 
-use super::search::{extract_graph_links, extract_title};
+use super::search::{extract_graph_links, extract_title, normalize_graph_alias};
 
-const MAX_INDEXED_FILES: usize = 10_000;
+const MAX_INDEXED_FILES: usize = 100_000;
 const TOKENIZER_NAME: &str = "hybrid_cjk_code";
+
+#[cfg(not(test))]
+const SYNC_TTL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const SYNC_TTL: Duration = Duration::ZERO;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedPageMeta {
     pub path: String,
     pub abs_path: PathBuf,
     pub title: String,
+    pub page_type: String,
+    pub tags: Vec<String>,
+    pub origin: Option<String>,
+    pub sources: Vec<String>,
     pub links: Vec<String>,
     pub vector_id: Option<String>,
     pub stem: Option<String>,
@@ -30,12 +40,34 @@ pub(crate) struct IndexedPageMeta {
     pub size: u64,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SearchIndexSnapshot {
-    pub candidates: Vec<String>,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedPageMaps {
     pub pages: BTreeMap<String, IndexedPageMeta>,
     pub page_paths_by_vector_id: BTreeMap<String, String>,
     pub legacy_page_paths: BTreeMap<String, String>,
+    pub reader_by_filename: HashMap<String, String>,
+    pub reader_backlinks: HashMap<String, Vec<String>>,
+    pub graph_adjacency: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SearchIndexSnapshot {
+    pub candidates: Vec<String>,
+    pub total_matched: usize,
+    pub maps: Arc<CachedPageMaps>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WikiPageMetadataEntry {
+    pub path: String,
+    pub title: String,
+    #[serde(rename = "type")]
+    pub page_type: String,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    pub sources: Vec<String>,
 }
 
 struct ProjectIndexState {
@@ -46,6 +78,8 @@ struct ProjectIndexState {
     path_text_field: Field,
     body_field: Field,
     pages: BTreeMap<String, IndexedPageMeta>,
+    cached_maps: Arc<CachedPageMaps>,
+    last_synced: Option<Instant>,
 }
 
 static PROJECT_INDEXES: OnceLock<Mutex<HashMap<String, Arc<Mutex<ProjectIndexState>>>>> =
@@ -224,11 +258,225 @@ fn vector_page_id(relative_path: &str) -> Option<String> {
     (!without_ext.is_empty()).then(|| without_ext.to_string())
 }
 
+fn parse_frontmatter_metadata(
+    content: &str,
+    rel_path: &str,
+    file_name: &str,
+) -> (String, Vec<String>, Option<String>, Vec<String>) {
+    let mut page_type: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut origin: Option<String> = None;
+    let mut sources: Vec<String> = Vec::new();
+
+    let normalized = content.replace("\r\n", "\n");
+    if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let fm = &rest[..end_idx];
+            let mut in_sources_block = false;
+            let mut in_tags_block = false;
+            for raw_line in fm.lines() {
+                let trimmed = raw_line.trim();
+                let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+
+                if in_sources_block {
+                    if is_indented || trimmed.starts_with("- ") {
+                        if let Some(item) = trimmed.strip_prefix("- ") {
+                            let val = item.trim().trim_matches('"').trim_matches('\'').trim();
+                            if !val.is_empty() {
+                                sources.push(val.to_string());
+                            }
+                        }
+                        continue;
+                    } else if !trimmed.is_empty() {
+                        in_sources_block = false;
+                    }
+                }
+                if in_tags_block {
+                    if is_indented || trimmed.starts_with("- ") {
+                        if let Some(item) = trimmed.strip_prefix("- ") {
+                            let val = item.trim().trim_matches('"').trim_matches('\'').trim();
+                            if !val.is_empty() {
+                                tags.push(val.to_string());
+                            }
+                        }
+                        continue;
+                    } else if !trimmed.is_empty() {
+                        in_tags_block = false;
+                    }
+                }
+
+                if let Some(v) = trimmed.strip_prefix("type:") {
+                    let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_lowercase();
+                    if !cleaned.is_empty() {
+                        page_type = Some(cleaned);
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("origin:") {
+                    let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if !cleaned.is_empty() {
+                        origin = Some(cleaned);
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("tags:") {
+                    let val = v.trim();
+                    if val.starts_with('[') && val.ends_with(']') {
+                        for item in val[1..val.len() - 1].split(',') {
+                            let t = item.trim().trim_matches('"').trim_matches('\'').trim();
+                            if !t.is_empty() {
+                                tags.push(t.to_string());
+                            }
+                        }
+                    } else if val.is_empty() {
+                        in_tags_block = true;
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("sources:") {
+                    let val = v.trim();
+                    if val.starts_with('[') && val.ends_with(']') {
+                        for item in val[1..val.len() - 1].split(',') {
+                            let s = item.trim().trim_matches('"').trim_matches('\'').trim();
+                            if !s.is_empty() {
+                                sources.push(s.to_string());
+                            }
+                        }
+                    } else if val.is_empty() {
+                        in_sources_block = true;
+                    } else {
+                        let s = val.trim_matches('"').trim_matches('\'').trim();
+                        if !s.is_empty() {
+                            sources.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let resolved_type = page_type.unwrap_or_else(|| infer_wiki_type_from_path(rel_path, file_name));
+    (resolved_type, tags, origin, sources)
+}
+
+fn infer_wiki_type_from_path(rel_path: &str, file_name: &str) -> String {
+    if file_name.eq_ignore_ascii_case("overview.md") {
+        return "overview".to_string();
+    }
+    let norm = normalize_path(rel_path).to_lowercase();
+    let after_wiki = norm.strip_prefix("wiki/").unwrap_or(&norm);
+    if let Some((folder, _)) = after_wiki.split_once('/') {
+        match folder {
+            "entities" => return "entity".to_string(),
+            "concepts" => return "concept".to_string(),
+            "sources" => return "source".to_string(),
+            "synthesis" | "syntheses" => return "synthesis".to_string(),
+            "findings" => return "finding".to_string(),
+            "theses" => return "thesis".to_string(),
+            "methodologies" => return "methodology".to_string(),
+            "comparisons" => return "comparison".to_string(),
+            "queries" => return "query".to_string(),
+            _ => {}
+        }
+    }
+    "other".to_string()
+}
+
+fn rebuild_cached_maps(pages: &BTreeMap<String, IndexedPageMeta>) -> Arc<CachedPageMaps> {
+    let mut page_paths_by_vector_id = BTreeMap::new();
+    let mut legacy_stem_candidates = BTreeMap::<String, Vec<String>>::new();
+    let mut reader_by_filename = HashMap::<String, String>::with_capacity(pages.len());
+    let mut aliases = HashMap::<String, String>::with_capacity(pages.len() * 4);
+
+    for (norm, meta) in pages {
+        if let Some(vid) = &meta.vector_id {
+            page_paths_by_vector_id.insert(vid.clone(), meta.path.clone());
+        }
+        if let Some(stem) = &meta.stem {
+            legacy_stem_candidates
+                .entry(stem.clone())
+                .or_default()
+                .push(meta.path.clone());
+        }
+        if let Some(fname) = Path::new(norm.as_str()).file_name().and_then(|s| s.to_str()) {
+            // Preserve first-match semantics of BTreeMap::keys().find(...)
+            reader_by_filename
+                .entry(fname.to_string())
+                .or_insert_with(|| norm.clone());
+        }
+
+        let wiki_relative = meta.path.strip_prefix("wiki/").unwrap_or(&meta.path);
+        let stem_str = meta.stem.as_deref().unwrap_or("");
+        for alias in [meta.path.as_str(), wiki_relative, stem_str, meta.title.as_str()] {
+            if !alias.is_empty() {
+                aliases.insert(normalize_graph_alias(alias), norm.clone());
+            }
+        }
+    }
+
+    let legacy_page_paths = legacy_stem_candidates
+        .into_iter()
+        .filter_map(|(stem, paths)| (paths.len() == 1).then(|| (stem, paths[0].clone())))
+        .collect();
+
+    // Precompute O(1) reader backlinks and undirected graph adjacency
+    let mut reader_backlinks_sets = HashMap::<String, BTreeSet<String>>::new();
+    let mut adjacency_sets = HashMap::<String, BTreeSet<String>>::new();
+
+    for (source, meta) in pages {
+        for link in &meta.links {
+            // Reader exact/filename backlinks
+            let trimmed = link.trim().replace('\\', "/");
+            let reader_target = if trimmed.contains('/') {
+                pages.contains_key(&trimmed).then_some(trimmed.as_str())
+            } else {
+                let fname = if trimmed.ends_with(".md") {
+                    trimmed
+                } else {
+                    format!("{trimmed}.md")
+                };
+                reader_by_filename.get(&fname).map(String::as_str)
+            };
+            if let Some(target) = reader_target {
+                if target != source.as_str() {
+                    reader_backlinks_sets
+                        .entry(target.to_string())
+                        .or_default()
+                        .insert(source.clone());
+                }
+            }
+
+            // Undirected search graph adjacency
+            if let Some(target) = aliases.get(&normalize_graph_alias(link)) {
+                if source != target {
+                    adjacency_sets
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(target.clone());
+                    adjacency_sets
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(source.clone());
+                }
+            }
+        }
+    }
+
+    let reader_backlinks = reader_backlinks_sets
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+    let graph_adjacency = adjacency_sets
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+
+    Arc::new(CachedPageMaps {
+        pages: pages.clone(),
+        page_paths_by_vector_id,
+        legacy_page_paths,
+        reader_by_filename,
+        reader_backlinks,
+        graph_adjacency,
+    })
+}
+
 fn open_or_create_project_state(project_path: &str) -> Result<ProjectIndexState, String> {
     let (schema, path_field, title_field, path_text_field, body_field) = build_schema();
-    // Use an in-memory Tantivy index backed by incremental disk metadata sync.
-    // This avoids cross-process file lock conflicts on `.llm-wiki/` while keeping
-    // startup instant and indexing purely incremental per changed markdown file.
     let index = Index::create_in_ram(schema);
     index
         .tokenizers()
@@ -247,6 +495,8 @@ fn open_or_create_project_state(project_path: &str) -> Result<ProjectIndexState,
         path_text_field,
         body_field,
         pages: BTreeMap::new(),
+        cached_maps: Arc::new(CachedPageMaps::default()),
+        last_synced: None,
     };
     sync_state_with_disk(&mut state, project_path)?;
     Ok(state)
@@ -261,8 +511,14 @@ fn file_mtime_nanos(meta: &fs::Metadata) -> u128 {
 }
 
 fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Result<(), String> {
+    if let Some(last) = state.last_synced {
+        if last.elapsed() < SYNC_TTL {
+            return Ok(());
+        }
+    }
+
     let wiki_root = Path::new(project_path).join("wiki");
-    let mut seen_paths = HashSet::new();
+    let mut seen_paths = HashSet::with_capacity(state.pages.len().max(64));
     let mut changed: Vec<(String, PathBuf, u128, u64)> = Vec::new();
 
     if wiki_root.exists() {
@@ -279,6 +535,10 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
             }
             count += 1;
             if count > MAX_INDEXED_FILES {
+                eprintln!(
+                    "[SearchIndex] stopped indexing '{}' after {} markdown files",
+                    project_path, MAX_INDEXED_FILES
+                );
                 break;
             }
             let Ok(meta) = entry.metadata() else {
@@ -308,6 +568,7 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         .collect();
 
     if changed.is_empty() && removed.is_empty() {
+        state.last_synced = Some(Instant::now());
         return Ok(());
     }
 
@@ -332,6 +593,8 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
             .and_then(|v| v.to_str())
             .unwrap_or_default();
         let title = extract_title(&content, file_name);
+        let (page_type, tags, origin, sources) =
+            parse_frontmatter_metadata(&content, &norm, file_name);
         let links = extract_graph_links(&content);
         let vector_id = vector_page_id(&norm);
         let stem = abs_path
@@ -355,6 +618,10 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
                 path: norm,
                 abs_path,
                 title,
+                page_type,
+                tags,
+                origin,
+                sources,
                 links,
                 vector_id,
                 stem,
@@ -371,7 +638,34 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         .reader
         .reload()
         .map_err(|e| format!("Failed to reload search index: {e}"))?;
+    state.cached_maps = rebuild_cached_maps(&state.pages);
+    state.last_synced = Some(Instant::now());
     Ok(())
+}
+
+pub(crate) fn invalidate_project_index_for_path(path: &Path) {
+    let Some(registry) = PROJECT_INDEXES.get() else {
+        return;
+    };
+    let norm_target = normalize_path(&path.to_string_lossy());
+    let handles: Vec<Arc<Mutex<ProjectIndexState>>> = {
+        let Ok(guard) = registry.lock() else {
+            return;
+        };
+        guard
+            .iter()
+            .filter(|(proj_key, _)| {
+                let prefix = proj_key.trim_end_matches('/');
+                norm_target == prefix || norm_target.starts_with(&format!("{prefix}/"))
+            })
+            .map(|(_, h)| Arc::clone(h))
+            .collect()
+    };
+    for handle in handles {
+        if let Ok(mut state) = handle.lock() {
+            state.last_synced = None;
+        }
+    }
 }
 
 fn get_or_init_project_index(project_path: &str) -> Result<Arc<Mutex<ProjectIndexState>>, String> {
@@ -396,15 +690,48 @@ fn get_or_init_project_index(project_path: &str) -> Result<Arc<Mutex<ProjectInde
     Ok(Arc::clone(guard.entry(key).or_insert(created)))
 }
 
-pub(crate) fn sync_and_list_pages(
-    project_path: &str,
-) -> Result<BTreeMap<String, IndexedPageMeta>, String> {
+pub(crate) fn sync_and_get_cached_maps(project_path: &str) -> Result<Arc<CachedPageMaps>, String> {
     let handle = get_or_init_project_index(project_path)?;
     let mut state = handle
         .lock()
         .map_err(|_| "Project search index lock poisoned".to_string())?;
     sync_state_with_disk(&mut state, project_path)?;
-    Ok(state.pages.clone())
+    Ok(Arc::clone(&state.cached_maps))
+}
+
+#[tauri::command]
+pub async fn list_wiki_page_metadata(
+    project_path: String,
+) -> Result<Vec<WikiPageMetadataEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        let maps = sync_and_get_cached_maps(&project_path)?;
+        let base = Path::new(&project_path);
+        let mut out = Vec::with_capacity(maps.pages.len());
+        for meta in maps.pages.values() {
+            let file_name = meta
+                .abs_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if file_name.eq_ignore_ascii_case("index.md")
+                || file_name.eq_ignore_ascii_case("log.md")
+            {
+                continue;
+            }
+            let abs_str = normalize_path(&base.join(&meta.path).to_string_lossy());
+            out.push(WikiPageMetadataEntry {
+                path: abs_str,
+                title: meta.title.clone(),
+                page_type: meta.page_type.clone(),
+                tags: meta.tags.clone(),
+                origin: meta.origin.clone(),
+                sources: meta.sources.clone(),
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("list_wiki_page_metadata worker failed: {e}"))?
 }
 
 pub(crate) fn sync_and_query_candidates(
@@ -421,6 +748,7 @@ pub(crate) fn sync_and_query_candidates(
 
     let mut candidate_set = BTreeSet::new();
     let mut candidates = Vec::new();
+    let mut total_matched = 0usize;
 
     // 1) Fast Tantivy inverted-index lookup across path_text, title, and body.
     let mut raw_terms = Vec::new();
@@ -451,8 +779,11 @@ pub(crate) fn sync_and_query_candidates(
             }
         }
         let bool_query = BooleanQuery::new(clauses);
-        let limit = max_candidates.max(80);
-        if let Ok(top_docs) = searcher.search(&bool_query, &TopDocs::with_limit(limit)) {
+        let limit = max_candidates.max(200);
+        if let Ok((top_docs, matched_count)) =
+            searcher.search(&bool_query, &(TopDocs::with_limit(limit), Count))
+        {
+            total_matched = matched_count;
             for (_score, addr) in top_docs {
                 if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
                     if let Some(path) = doc
@@ -472,6 +803,7 @@ pub(crate) fn sync_and_query_candidates(
     //    partial prefixes or punctuation-heavy queries with zero disk reads).
     let query_lower = query.trim().to_lowercase();
     if !query_lower.is_empty() {
+        let mut extra_matches = 0usize;
         for (norm, meta) in &state.pages {
             if candidate_set.contains(norm) {
                 continue;
@@ -486,33 +818,17 @@ pub(crate) fn sync_and_query_candidates(
             {
                 candidate_set.insert(norm.clone());
                 candidates.push(norm.clone());
+                extra_matches += 1;
             }
         }
+        total_matched = total_matched.max(candidates.len()).saturating_add(
+            if total_matched >= candidates.len() { 0 } else { extra_matches },
+        );
     }
-
-    // Build lookup maps directly from cached metadata (zero disk I/O).
-    let mut page_paths_by_vector_id = BTreeMap::new();
-    let mut legacy_stem_candidates = BTreeMap::<String, Vec<String>>::new();
-    for meta in state.pages.values() {
-        if let Some(vid) = &meta.vector_id {
-            page_paths_by_vector_id.insert(vid.clone(), meta.path.clone());
-        }
-        if let Some(stem) = &meta.stem {
-            legacy_stem_candidates
-                .entry(stem.clone())
-                .or_default()
-                .push(meta.path.clone());
-        }
-    }
-    let legacy_page_paths = legacy_stem_candidates
-        .into_iter()
-        .filter_map(|(stem, paths)| (paths.len() == 1).then(|| (stem, paths[0].clone())))
-        .collect();
 
     Ok(SearchIndexSnapshot {
         candidates,
-        pages: state.pages.clone(),
-        page_paths_by_vector_id,
-        legacy_page_paths,
+        total_matched,
+        maps: Arc::clone(&state.cached_maps),
     })
 }

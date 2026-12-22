@@ -1796,6 +1796,92 @@ async fn parse_local_cli(
     })
 }
 
+fn mineru_cache_path(
+    config: &MineruRustConfig,
+    src: &Path,
+    asset_options: &MineruAssetOptions,
+) -> Option<PathBuf> {
+    if !src.is_file() {
+        return None;
+    }
+    let bytes = fs::read(src).ok()?;
+    let mut file_hasher = Sha256::new();
+    file_hasher.update(&bytes);
+    let file_hex = format!("{:x}", file_hasher.finalize());
+    let file_prefix = &file_hex[..24.min(file_hex.len())];
+
+    let mut cfg_hasher = Sha256::new();
+    let extra_str = config
+        .extra_params
+        .as_ref()
+        .and_then(|m| serde_json::to_string(m).ok())
+        .unwrap_or_default();
+    let cfg_sig = format!(
+        "v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}",
+        config.backend.as_deref().unwrap_or("cloud"),
+        config.local_endpoint.as_deref().unwrap_or(DEFAULT_LOCAL_ENDPOINT),
+        config.model_version.as_deref().unwrap_or(""),
+        config.custom_model_version.as_deref().unwrap_or(""),
+        config.local_backend.as_deref().unwrap_or(""),
+        config.custom_local_backend.as_deref().unwrap_or(""),
+        config.local_tier.as_deref().unwrap_or(""),
+        config.local_effort.as_deref().unwrap_or(""),
+        config.local_parse_method.as_deref().unwrap_or(""),
+        config.local_formula_enabled,
+        config.local_table_enabled,
+        config.local_image_analysis,
+        config.local_language.as_deref().unwrap_or(""),
+        extra_str,
+    );
+    cfg_hasher.update(cfg_sig.as_bytes());
+    let cfg_hex = format!("{:x}", cfg_hasher.finalize());
+    let cfg_prefix = &cfg_hex[..16.min(cfg_hex.len())];
+
+    Some(
+        Path::new(&asset_options.project_path)
+            .join(".llm-wiki")
+            .join("mineru-cache")
+            .join(format!("{file_prefix}_{cfg_prefix}.json")),
+    )
+}
+
+fn try_read_mineru_cache(cache_path: &Path) -> Option<MineruParseResponse> {
+    let raw = fs::read_to_string(cache_path).ok()?;
+    let cached: MineruParseResponse = serde_json::from_str(&raw).ok()?;
+    if cached.markdown.trim().is_empty() {
+        return None;
+    }
+    for img in &cached.saved_images {
+        if !img.abs_path.is_empty() && !Path::new(&img.abs_path).is_file() {
+            return None;
+        }
+    }
+    Some(cached)
+}
+
+fn write_mineru_cache(cache_path: &Path, response: &MineruParseResponse) {
+    if response.markdown.trim().is_empty() {
+        return;
+    }
+    if let Some(parent) = cache_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if let Ok(serialized) = serde_json::to_string(response) {
+        let tmp = cache_path.with_extension(format!(
+            "json.tmp.{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        if fs::write(&tmp, serialized).is_ok() {
+            let _ = fs::rename(&tmp, cache_path);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn mineru_parse_document(
     config: MineruRustConfig,
@@ -1805,7 +1891,17 @@ pub async fn mineru_parse_document(
 ) -> Result<MineruParseResponse, String> {
     let backend = config.backend.as_deref().unwrap_or("cloud");
     let src = PathBuf::from(&source_path);
-    match backend {
+    let cache_path = asset_options
+        .as_ref()
+        .and_then(|opts| mineru_cache_path(&config, &src, opts));
+    if let Some(cp) = cache_path.as_deref() {
+        if let Some(hit) = try_read_mineru_cache(cp) {
+            eprintln!("[MinerU] cache hit for '{}'", source_path);
+            return Ok(hit);
+        }
+    }
+
+    let result = match backend {
         "cli" => parse_local_cli(&config, &src, asset_options.as_ref()).await,
         "local" => {
             let client = build_http_client()?;
@@ -1822,7 +1918,12 @@ pub async fn mineru_parse_document(
             )
             .await
         }
+    }?;
+
+    if let Some(cp) = cache_path.as_deref() {
+        write_mineru_cache(cp, &result);
     }
+    Ok(result)
 }
 
 #[tauri::command]

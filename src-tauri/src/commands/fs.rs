@@ -1259,6 +1259,7 @@ pub async fn write_file(path: String, contents: String) -> Result<(), String> {
                 .map_err(|e| format!("Failed to write file '{}': {}", path, e))?;
             crate::commands::file_history::record_file_version(p, "human", "ui.write_file");
             file_sync::mark_app_write_path(p);
+            crate::commands::search_index::invalidate_project_index_for_path(p);
             Ok(())
         })
     })
@@ -1336,6 +1337,7 @@ pub async fn write_file_atomic(path: String, contents: String) -> Result<(), Str
             })?;
             crate::commands::file_history::record_file_version(p, "human", "ui.write_file_atomic");
             file_sync::mark_app_write_path(p);
+            crate::commands::search_index::invalidate_project_index_for_path(p);
             Ok(())
         })
     })
@@ -1747,6 +1749,7 @@ pub async fn delete_file(path: String) -> Result<(), String> {
                     .map_err(|e| format!("Failed to delete file '{}': {}", path, e))?;
             }
             file_sync::mark_app_write_path(p);
+            crate::commands::search_index::invalidate_project_index_for_path(p);
             Ok(())
         })
     })

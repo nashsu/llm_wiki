@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,14 +55,6 @@ pub struct ProjectSearchResponse {
     pub token_hits: usize,
     pub vector_hits: usize,
     pub graph_hits: usize,
-}
-
-#[derive(Debug, Clone)]
-struct GraphPage {
-    path: String,
-    abs_path: PathBuf,
-    title: String,
-    links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -177,21 +169,8 @@ fn get_page_links_inner(project_path: &str, file_path: &str) -> Result<PageLinks
     }
 
     let canonical_project = project.to_string_lossy();
-    let indexed = search_index::sync_and_list_pages(&canonical_project)?;
-    let pages: BTreeMap<String, GraphPage> = indexed
-        .into_iter()
-        .map(|(norm, meta)| {
-            (
-                norm,
-                GraphPage {
-                    path: meta.path,
-                    abs_path: meta.abs_path,
-                    title: meta.title,
-                    links: meta.links,
-                },
-            )
-        })
-        .collect();
+    let maps = search_index::sync_and_get_cached_maps(&canonical_project)?;
+    let pages = &maps.pages;
 
     let current_path = normalize_path(&relative_to_project(&canonical_project, &file));
     let current = pages
@@ -200,8 +179,8 @@ fn get_page_links_inner(project_path: &str, file_path: &str) -> Result<PageLinks
     let mut outgoing = Vec::new();
     let mut missing = Vec::new();
     for link in &current.links {
-        if let Some(target_path) = resolve_reader_wikilink(&pages, link) {
-            if target_path.as_str() == current_path {
+        if let Some(target_path) = resolve_reader_wikilink(&maps, link) {
+            if target_path == current_path.as_str() {
                 continue;
             }
             if let Some(target) = pages.get(target_path) {
@@ -221,15 +200,11 @@ fn get_page_links_inner(project_path: &str, file_path: &str) -> Result<PageLinks
     }
 
     let mut backlinks = Vec::new();
-    for (path, page) in &pages {
-        if path == &current_path {
-            continue;
-        }
-        let links_here = page.links.iter().any(|link| {
-            resolve_reader_wikilink(&pages, link)
-                .is_some_and(|target| target.as_str() == current_path)
-        });
-        if links_here {
+    if let Some(source_paths) = maps.reader_backlinks.get(&current_path) {
+        for source_path in source_paths {
+            let Some(page) = pages.get(source_path) else {
+                continue;
+            };
             let page_content = fs::read_to_string(&page.abs_path).unwrap_or_default();
             backlinks.push(PageLinkEntry {
                 title: page.title.clone(),
@@ -256,23 +231,19 @@ fn get_page_links_inner(project_path: &str, file_path: &str) -> Result<PageLinks
 /// filename after adding `.md`. Deliberately avoid title and fuzzy aliases so
 /// the links panel never claims a target that the rendered page cannot open.
 fn resolve_reader_wikilink<'a>(
-    pages: &'a BTreeMap<String, GraphPage>,
+    maps: &'a search_index::CachedPageMaps,
     link: &str,
-) -> Option<&'a String> {
+) -> Option<&'a str> {
     let link = link.trim().replace('\\', "/");
     if link.contains('/') {
-        return pages.get_key_value(&link).map(|(path, _)| path);
+        return maps.pages.get_key_value(&link).map(|(path, _)| path.as_str());
     }
     let filename = if link.ends_with(".md") {
         link
     } else {
         format!("{link}.md")
     };
-    pages.keys().find(|path| {
-        std::path::Path::new(path.as_str())
-            .file_name()
-            .is_some_and(|name| name == filename.as_str())
-    })
+    maps.reader_by_filename.get(&filename).map(String::as_str)
 }
 
 pub async fn resolve_query_embedding(
@@ -333,34 +304,20 @@ pub async fn search_project_inner(
         &effective_tokens,
         limit.max(60),
     )?;
-    let page_paths_by_vector_id = snapshot.page_paths_by_vector_id;
-    let legacy_page_paths = snapshot.legacy_page_paths;
-    let graph_pages: BTreeMap<String, GraphPage> = snapshot
-        .pages
-        .iter()
-        .map(|(norm, meta)| {
-            (
-                norm.clone(),
-                GraphPage {
-                    path: meta.path.clone(),
-                    abs_path: meta.abs_path.clone(),
-                    title: meta.title.clone(),
-                    links: meta.links.clone(),
-                },
-            )
-        })
-        .collect();
+    let maps = snapshot.maps;
+    let page_paths_by_vector_id = &maps.page_paths_by_vector_id;
+    let legacy_page_paths = &maps.legacy_page_paths;
 
     // Only read candidate files recalled by Tantivy (avoiding full-disk reads).
     // For small vaults where a substring query found zero inverted-index hits,
     // fall back to checking remaining pages so edge-case substring matches still work.
-    let candidate_paths: Vec<String> = if snapshot.candidates.is_empty() && snapshot.pages.len() <= 200 {
-        snapshot.pages.keys().cloned().collect()
+    let candidate_paths: Vec<String> = if snapshot.candidates.is_empty() && maps.pages.len() <= 200 {
+        maps.pages.keys().cloned().collect()
     } else {
         snapshot.candidates
     };
     for norm_path in candidate_paths {
-        let Some(meta) = snapshot.pages.get(&norm_path) else {
+        let Some(meta) = maps.pages.get(&norm_path) else {
             continue;
         };
         let Ok(content) = fs::read_to_string(&meta.abs_path) else {
@@ -407,8 +364,8 @@ pub async fn search_project_inner(
                     }
                     materialize_vector_only_results(
                         &vector_results,
-                        &page_paths_by_vector_id,
-                        &legacy_page_paths,
+                        page_paths_by_vector_id,
+                        legacy_page_paths,
                         &project_path,
                         &mut results,
                         include_content,
@@ -429,7 +386,7 @@ pub async fn search_project_inner(
             &token_rank,
             &vector_rank,
             &vector_score,
-            &legacy_page_paths,
+            legacy_page_paths,
         );
     }
 
@@ -441,15 +398,21 @@ pub async fn search_project_inner(
     });
     let graph_hits = blend_graph_results(
         &mut results,
-        &graph_pages,
+        &maps,
         limit,
         vector_hits,
         include_content,
     );
 
+    let total_token_hits = if token_rank.is_empty() {
+        0
+    } else {
+        snapshot.total_matched.max(token_rank.len())
+    };
+
     Ok(ProjectSearchResponse {
         mode: search_mode(token_rank.is_empty(), vector_hits, graph_hits).to_string(),
-        token_hits: token_rank.len(),
+        token_hits: total_token_hits,
         vector_hits,
         graph_hits,
         results,
@@ -516,49 +479,18 @@ fn graph_result_quota(limit: usize, vector_hits: usize) -> usize {
 
 fn blend_graph_results(
     ranked_results: &mut Vec<ProjectSearchResult>,
-    pages: &BTreeMap<String, GraphPage>,
+    maps: &search_index::CachedPageMaps,
     limit: usize,
     vector_hits: usize,
     include_content: bool,
 ) -> usize {
+    let pages = &maps.pages;
     if ranked_results.is_empty() || pages.is_empty() {
         ranked_results.truncate(limit);
         return 0;
     }
 
-    let mut aliases = BTreeMap::<String, String>::new();
-    for (normalized_path, page) in pages {
-        let wiki_relative = page.path.strip_prefix("wiki/").unwrap_or(&page.path);
-        let stem = file_stem(&page.path);
-        for alias in [
-            page.path.as_str(),
-            wiki_relative,
-            stem.as_str(),
-            page.title.as_str(),
-        ] {
-            aliases.insert(normalize_graph_alias(alias), normalized_path.clone());
-        }
-    }
-
-    let mut adjacency = BTreeMap::<String, BTreeSet<String>>::new();
-    for (source, page) in pages {
-        for link in &page.links {
-            let Some(target) = aliases.get(&normalize_graph_alias(link)) else {
-                continue;
-            };
-            if source == target {
-                continue;
-            }
-            adjacency
-                .entry(source.clone())
-                .or_default()
-                .insert(target.clone());
-            adjacency
-                .entry(target.clone())
-                .or_default()
-                .insert(source.clone());
-        }
-    }
+    let adjacency = &maps.graph_adjacency;
 
     let seed_paths: Vec<String> = ranked_results
         .iter()
@@ -655,7 +587,7 @@ fn blend_graph_results(
     graph_count
 }
 
-fn normalize_graph_alias(value: &str) -> String {
+pub(crate) fn normalize_graph_alias(value: &str) -> String {
     value
         .split('#')
         .next()
