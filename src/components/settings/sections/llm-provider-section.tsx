@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2, RefreshCw } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@tauri-apps/api/core"
 import { Input } from "@/components/ui/input"
@@ -557,7 +557,7 @@ function PresetRow({
               </div>
             </div>
           )}
-          {preset.provider === "custom" && apiMode === "chat_completions" && (
+          {!isLocalCliProvider && (
             <div className="space-y-2">
               <Label>{t("settings.sections.llm.extraRequestBody")}</Label>
               <textarea
@@ -574,7 +574,7 @@ function PresetRow({
                     setExtraBodyError(true)
                   }
                 }}
-                rows={4}
+                rows={3}
                 spellCheck={false}
                 placeholder={'{\n  "enable_thinking": false\n}'}
                 className={`w-full resize-y rounded-md border bg-background px-3 py-2 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-ring ${extraBodyError ? "border-destructive" : ""}`}
@@ -726,6 +726,27 @@ function PresetRow({
               suggestions={preset.suggestedModels ?? []}
               placeholder={preset.defaultModel ?? "e.g. gpt-4o"}
               onChange={(v) => onChange({ model: v })}
+              onFetchModels={
+                !isLocalCliProvider && preset.provider !== "azure"
+                  ? async () => {
+                      const effectiveBase =
+                        preset.provider === "ollama"
+                          ? resolvedConfig.ollamaUrl
+                          : preset.provider === "custom"
+                            ? resolvedConfig.customEndpoint
+                            : baseUrl || preset.baseUrl || ""
+                      return invoke<string[]>("fetch_provider_models", {
+                        request: {
+                          provider: preset.provider,
+                          apiMode,
+                          baseUrl: effectiveBase || undefined,
+                          apiKey: apiKey || undefined,
+                          customHeaders: ov.customHeaders,
+                        },
+                      })
+                    }
+                  : undefined
+              }
             />
           </div>
 
@@ -1043,28 +1064,110 @@ interface ModelPickerProps {
   suggestions: string[]
   placeholder: string
   onChange: (value: string) => void
+  onFetchModels?: () => Promise<string[]>
 }
 
 /**
- * Model input with a chip-based suggestion row above it. The input stays
- * free-text so users can always type unlisted models (fine-tunes, preview
- * IDs, local Ollama tags, etc.). Clicking a chip just fills the input.
- *
- * The currently-selected chip (if the value matches one of the suggestions)
- * gets the accent highlight so users can see at a glance which preset
- * model is active without reading the text field. Presets with no
- * `suggestedModels` render the input alone.
+ * Model input with a chip-based suggestion row above it and an optional
+ * upstream model-list refresh action. The input stays free-text so users can
+ * always type unlisted models (fine-tunes, preview IDs, local Ollama tags).
  */
-function ModelPicker({ value, suggestions, placeholder, onChange }: ModelPickerProps) {
+function ModelPicker({ value, suggestions, placeholder, onChange, onFetchModels }: ModelPickerProps) {
   const { t } = useTranslation()
-  const hasSuggestions = suggestions.length > 0
-  const isCustom = hasSuggestions && value.length > 0 && !suggestions.includes(value)
+  const [fetchedModels, setFetchedModels] = useState<string[]>([])
+  const [fetching, setFetching] = useState(false)
+  const [fetchError, setFetchError] = useState<string | null>(null)
+  const [filterText, setFilterText] = useState("")
+
+  const mergedSuggestions = useMemo(() => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const m of [...suggestions, ...fetchedModels]) {
+      if (!seen.has(m)) {
+        seen.add(m)
+        out.push(m)
+      }
+    }
+    return out
+  }, [suggestions, fetchedModels])
+
+  const visibleSuggestions = useMemo(() => {
+    const q = filterText.trim().toLowerCase()
+    const list = q
+      ? mergedSuggestions.filter((m) => m.toLowerCase().includes(q))
+      : mergedSuggestions
+    return list.slice(0, 60)
+  }, [mergedSuggestions, filterText])
+
+  const hasSuggestions = mergedSuggestions.length > 0
+  const isCustom = hasSuggestions && value.length > 0 && !mergedSuggestions.includes(value)
+
+  async function handleFetch() {
+    if (!onFetchModels || fetching) return
+    setFetching(true)
+    setFetchError(null)
+    try {
+      const models = await onFetchModels()
+      setFetchedModels(models)
+    } catch (err) {
+      setFetchError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setFetching(false)
+    }
+  }
 
   return (
     <div className="space-y-2">
+      <div className="flex items-center gap-2">
+        <Input
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className="flex-1"
+        />
+        {onFetchModels && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={fetching}
+            onClick={() => void handleFetch()}
+            title={t("settings.sections.llm.fetchModelsTitle", {
+              defaultValue: "Fetch latest available models from upstream API",
+            })}
+            className="shrink-0 gap-1.5"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${fetching ? "animate-spin" : ""}`} />
+            {fetching
+              ? t("settings.sections.llm.fetchingModels", { defaultValue: "Fetching..." })
+              : t("settings.sections.llm.fetchModels", { defaultValue: "Fetch Models" })}
+          </Button>
+        )}
+      </div>
+      {fetchError && (
+        <p className="text-xs text-destructive">{fetchError}</p>
+      )}
+      {fetchedModels.length > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {t("settings.sections.llm.fetchedModelsCount", {
+            count: fetchedModels.length,
+            defaultValue: "Loaded {{count}} upstream models. Click a chip to select or type any custom ID above.",
+          })}
+        </p>
+      )}
+      {mergedSuggestions.length > 14 && (
+        <Input
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          placeholder={t("settings.sections.llm.filterModelsPlaceholder", {
+            defaultValue: "Filter models...",
+          })}
+          className="h-7 text-xs"
+        />
+      )}
       {hasSuggestions && (
-        <div className="flex flex-wrap gap-1.5">
-          {suggestions.map((m) => {
+        <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
+          {visibleSuggestions.map((m) => {
             const active = m === value
             return (
               <button
@@ -1098,11 +1201,6 @@ function ModelPicker({ value, suggestions, placeholder, onChange }: ModelPickerP
           </button>
         </div>
       )}
-      <Input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-      />
     </div>
   )
 }

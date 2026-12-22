@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react"
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { convertFileSrc } from "@tauri-apps/api/core"
 import ReactMarkdown from "react-markdown"
@@ -38,7 +38,12 @@ import { filterRawSourceTree } from "@/lib/source-filter"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { getFileCategory, getFileExtension, isTextReadable } from "@/lib/file-types"
 import { AgentFileActivity } from "@/components/chat/agent-file-activity"
-import { ReferenceKnowledgeGraph } from "@/components/chat/reference-knowledge-graph"
+
+const ReferenceKnowledgeGraph = lazy(() =>
+  import("@/components/chat/reference-knowledge-graph").then((m) => ({
+    default: m.ReferenceKnowledgeGraph,
+  }))
+)
 
 // Module-level cache of source file names
 let cachedSourceFiles: string[] = []
@@ -1146,7 +1151,9 @@ function CitedReferencesPanel({
             )}
           </div>
           <div className="px-2 pb-1.5">
-        <ReferenceKnowledgeGraph references={citedPages} onOpenReference={openCitedPage} />
+        <Suspense fallback={null}>
+          <ReferenceKnowledgeGraph references={citedPages} onOpenReference={openCitedPage} />
+        </Suspense>
         {visiblePages.map((page, i) => {
           const refType = getRefType(page.path, page)
           const config = REF_TYPE_CONFIG[refType] ?? REF_TYPE_CONFIG.source

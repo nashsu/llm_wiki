@@ -41,15 +41,21 @@ export function startProjectFileWatcher(
   projectId: string,
   projectPath: string,
   sourceWatchConfig?: SourceWatchConfig,
+  keepExisting?: boolean,
 ): Promise<FileChangeRescanResult> {
-  return invoke<FileChangeRescanResult>("start_project_file_watcher", {
+  const args: Record<string, unknown> = {
     projectId,
     projectPath,
     sourceWatchConfig: normalizeSourceWatchConfig(sourceWatchConfig),
-  })
+  }
+  if (keepExisting) args.keepExisting = true
+  return invoke<FileChangeRescanResult>("start_project_file_watcher", args)
 }
 
-export function stopProjectFileWatcher(): Promise<void> {
+export function stopProjectFileWatcher(projectId?: string): Promise<void> {
+  if (projectId) {
+    return invoke<void>("stop_project_file_watcher", { projectId })
+  }
   return invoke<void>("stop_project_file_watcher")
 }
 

@@ -288,20 +288,33 @@ export type MineruLocalBackend =
   | "pipeline"
   | "vlm-engine"
   | "hybrid-engine"
+  | "hybrid-auto-engine"
+  | "vlm-auto-engine"
+  | "vlm-vllm-async-engine"
+  | "vlm-mlx-engine"
   | "vlm-http-client"
   | "hybrid-http-client"
 export type MineruParseMethod = "auto" | "txt" | "ocr"
-export type MineruEffort = "medium" | "high"
+export type MineruEffort = "low" | "medium" | "high"
+export type MineruTier = "auto" | "flash" | "basic" | "standard" | "advanced"
 
 export interface MineruConfig {
   enabled: boolean
-  /** Parsing backend: MinerU cloud API (default) or a self-hosted local service. */
-  backend?: "cloud" | "local"
+  /** Parsing backend: MinerU cloud API (default), self-hosted local HTTP service, or local CLI. */
+  backend?: "cloud" | "local" | "cli"
+  /** Optional override for cloud API base URL (defaults to https://mineru.net/api/v4). */
+  cloudEndpoint?: string
+  /** Optional custom upstream cloud model_version override (takes precedence over modelVersion). */
+  customModelVersion?: string
   /** Base URL of a compatible self-hosted MinerU HTTP wrapper. */
   localEndpoint?: string
   /** Optional Bearer token used only for the self-hosted MinerU service. */
   localToken?: string
   localBackend?: MineruLocalBackend
+  /** Optional free-form backend override for newest upstream MinerU engines. */
+  customLocalBackend?: string
+  /** MinerU 4.x unified parsing tier (auto lets server pick standard -> basic -> flash -> advanced). */
+  localTier?: MineruTier
   localEffort?: MineruEffort
   localParseMethod?: MineruParseMethod
   localLanguage?: string
@@ -309,6 +322,12 @@ export interface MineruConfig {
   localTableEnabled?: boolean
   localImageAnalysis?: boolean
   localServerUrl?: string
+  /** Command template for local CLI backend (supports {input} and {output}). */
+  cliCommand?: string
+  /** Extra upstream JSON/form parameters passed through verbatim. */
+  extraParams?: Record<string, unknown>
+  /** Extra HTTP headers for cloud/local requests. */
+  customHeaders?: Record<string, string>
   token: string
   modelVersion: MineruModelVersion
 }

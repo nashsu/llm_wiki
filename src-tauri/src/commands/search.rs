@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use walkdir::WalkDir;
 
-use crate::commands::vectorstore;
+use crate::commands::{search_index, vectorstore};
 use crate::panic_guard::run_guarded_async;
 
 const DEFAULT_RESULTS: usize = 20;
@@ -20,7 +19,6 @@ const TITLE_TOKEN_WEIGHT: f64 = 5.0;
 const CONTENT_TOKEN_WEIGHT: f64 = 1.0;
 const SNIPPET_CONTEXT: usize = 80;
 const SEARCH_EMBEDDING_TIMEOUT_SECS: u64 = 8;
-const MAX_SEARCH_FILES: usize = 10_000;
 const MIN_GRAPH_RESULT_RATIO: f64 = 0.15;
 const MAX_GRAPH_RESULT_RATIO: f64 = 0.30;
 const MAX_GRAPH_SEEDS: usize = 20;
@@ -62,8 +60,8 @@ pub struct ProjectSearchResponse {
 #[derive(Debug, Clone)]
 struct GraphPage {
     path: String,
+    abs_path: PathBuf,
     title: String,
-    content: String,
     links: Vec<String>,
 }
 
@@ -178,37 +176,22 @@ fn get_page_links_inner(project_path: &str, file_path: &str) -> Result<PageLinks
         return Err("Page links target must be an existing Markdown file under wiki/".to_string());
     }
 
-    let mut pages = BTreeMap::<String, GraphPage>::new();
     let canonical_project = project.to_string_lossy();
-    for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
-        if pages.len() >= MAX_SEARCH_FILES
-            || !entry.file_type().is_file()
-            || entry.path().extension().and_then(|value| value.to_str()) != Some("md")
-        {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let path = relative_to_project(&canonical_project, entry.path());
-        let title = extract_title(
-            &content,
-            entry
-                .path()
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default(),
-        );
-        pages.insert(
-            normalize_path(&path),
-            GraphPage {
-                path,
-                title,
-                links: extract_graph_links(&content),
-                content,
-            },
-        );
-    }
+    let indexed = search_index::sync_and_list_pages(&canonical_project)?;
+    let pages: BTreeMap<String, GraphPage> = indexed
+        .into_iter()
+        .map(|(norm, meta)| {
+            (
+                norm,
+                GraphPage {
+                    path: meta.path,
+                    abs_path: meta.abs_path,
+                    title: meta.title,
+                    links: meta.links,
+                },
+            )
+        })
+        .collect();
 
     let current_path = normalize_path(&relative_to_project(&canonical_project, &file));
     let current = pages
@@ -247,10 +230,11 @@ fn get_page_links_inner(project_path: &str, file_path: &str) -> Result<PageLinks
                 .is_some_and(|target| target.as_str() == current_path)
         });
         if links_here {
+            let page_content = fs::read_to_string(&page.abs_path).unwrap_or_default();
             backlinks.push(PageLinkEntry {
                 title: page.title.clone(),
                 path: Some(page.path.clone()),
-                snippet: Some(build_snippet(&page.content, &current.title)),
+                snippet: Some(build_snippet(&page_content, &current.title)),
             });
         }
     }
@@ -343,79 +327,57 @@ pub async fn search_project_inner(
     };
     let query_phrase = trim_query_punctuation(&query.to_lowercase());
     let mut results = Vec::new();
-    let mut page_paths_by_vector_id = BTreeMap::new();
-    let mut legacy_stem_candidates = BTreeMap::<String, Vec<String>>::new();
-    let mut graph_pages = BTreeMap::new();
-
-    let wiki_root = Path::new(&project_path).join("wiki");
-    if wiki_root.exists() {
-        let mut searched_files = 0usize;
-        for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || !entry
-                    .path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            {
-                continue;
-            }
-            searched_files += 1;
-            if searched_files > MAX_SEARCH_FILES {
-                eprintln!(
-                    "[Search] stopped scanning wiki after {MAX_SEARCH_FILES} markdown files in {project_path}"
-                );
-                break;
-            }
-            let content = match fs::read_to_string(entry.path()) {
-                Ok(content) => content,
-                Err(_) => continue,
-            };
-            let relative_path = relative_to_project(&project_path, entry.path());
-            if let Some(vector_id) = vector_page_id(&relative_path) {
-                page_paths_by_vector_id.insert(vector_id, relative_path.clone());
-            }
-            if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                legacy_stem_candidates
-                    .entry(stem.to_string())
-                    .or_default()
-                    .push(relative_path.clone());
-            }
-            let title = extract_title(
-                &content,
-                entry
-                    .path()
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or_default(),
-            );
-            let hit = score_file(
-                &project_path,
-                entry.path(),
-                &content,
-                &effective_tokens,
-                &query_phrase,
-                &query,
-                include_content,
-            );
-            graph_pages.insert(
-                normalize_path(&relative_path),
+    let snapshot = search_index::sync_and_query_candidates(
+        &project_path,
+        &query,
+        &effective_tokens,
+        limit.max(60),
+    )?;
+    let page_paths_by_vector_id = snapshot.page_paths_by_vector_id;
+    let legacy_page_paths = snapshot.legacy_page_paths;
+    let graph_pages: BTreeMap<String, GraphPage> = snapshot
+        .pages
+        .iter()
+        .map(|(norm, meta)| {
+            (
+                norm.clone(),
                 GraphPage {
-                    path: relative_path,
-                    title,
-                    links: extract_graph_links(&content),
-                    content,
+                    path: meta.path.clone(),
+                    abs_path: meta.abs_path.clone(),
+                    title: meta.title.clone(),
+                    links: meta.links.clone(),
                 },
-            );
-            if let Some(hit) = hit {
-                results.push(hit);
-            }
+            )
+        })
+        .collect();
+
+    // Only read candidate files recalled by Tantivy (avoiding full-disk reads).
+    // For small vaults where a substring query found zero inverted-index hits,
+    // fall back to checking remaining pages so edge-case substring matches still work.
+    let candidate_paths: Vec<String> = if snapshot.candidates.is_empty() && snapshot.pages.len() <= 200 {
+        snapshot.pages.keys().cloned().collect()
+    } else {
+        snapshot.candidates
+    };
+    for norm_path in candidate_paths {
+        let Some(meta) = snapshot.pages.get(&norm_path) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&meta.abs_path) else {
+            continue;
+        };
+        if let Some(hit) = score_file(
+            &project_path,
+            &meta.abs_path,
+            &content,
+            &effective_tokens,
+            &query_phrase,
+            &query,
+            include_content,
+        ) {
+            results.push(hit);
         }
     }
-    let legacy_page_paths = legacy_stem_candidates
-        .into_iter()
-        .filter_map(|(stem, paths)| (paths.len() == 1).then(|| (stem, paths[0].clone())))
-        .collect::<BTreeMap<_, _>>();
 
     let mut token_sorted = (0..results.len()).collect::<Vec<_>>();
     token_sorted.sort_by(|a, b| {
@@ -676,6 +638,7 @@ fn blend_graph_results(
             .into_iter()
             .collect::<Vec<_>>();
         let related = related_titles.join(", ");
+        let page_content = fs::read_to_string(&page.abs_path).unwrap_or_default();
         base_results.push(ProjectSearchResult {
             path: page.path.clone(),
             title: page.title.clone(),
@@ -683,8 +646,8 @@ fn blend_graph_results(
             title_match: false,
             score: graph_score / (RRF_K + 1.0),
             vector_score: None,
-            images: extract_image_refs(&page.content),
-            content: include_content.then(|| page.content.clone()),
+            images: extract_image_refs(&page_content),
+            content: include_content.then_some(page_content),
             graph_related_to: related_titles,
         });
     }

@@ -1,5 +1,5 @@
 import type { CustomApiMode } from "./llm-presets"
-import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
+import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, MineruTier, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
 
 /**
  * Shape of the draft state each section reads from and writes into.
@@ -85,10 +85,14 @@ export interface SettingsDraft {
 
   // MinerU PDF parsing
   mineruEnabled: boolean
-  mineruBackend: "cloud" | "local"
+  mineruBackend: "cloud" | "local" | "cli"
+  mineruCloudEndpoint: string
+  mineruCustomModelVersion: string
   mineruLocalEndpoint: string
   mineruLocalToken: string
   mineruLocalBackend: MineruLocalBackend
+  mineruCustomLocalBackend: string
+  mineruLocalTier: MineruTier
   mineruLocalEffort: MineruEffort
   mineruLocalParseMethod: MineruParseMethod
   mineruLocalLanguage: string
@@ -96,6 +100,9 @@ export interface SettingsDraft {
   mineruLocalTableEnabled: boolean
   mineruLocalImageAnalysis: boolean
   mineruLocalServerUrl: string
+  mineruCliCommand: string
+  mineruExtraParamsJson: string
+  mineruCustomHeadersText: string
   mineruToken: string
   mineruModelVersion: MineruModelVersion
 

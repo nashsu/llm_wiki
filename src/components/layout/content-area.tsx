@@ -1,14 +1,41 @@
-import { useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useState } from "react"
 import { useWikiStore } from "@/stores/wiki-store"
-import { ChatPanel } from "@/components/chat/chat-panel"
-import { SettingsView } from "@/components/settings/settings-view"
-import { SkillsSection } from "@/components/settings/sections/skills-section"
-import { SourcesView } from "@/components/sources/sources-view"
-import { ReviewView } from "@/components/review/review-view"
-import { LintView } from "@/components/lint/lint-view"
-import { SearchView } from "@/components/search/search-view"
-import { GraphView } from "@/components/graph/graph-view"
-import { PreviewPanel } from "./preview-panel"
+
+const ChatPanel = lazy(() =>
+  import("@/components/chat/chat-panel").then((m) => ({ default: m.ChatPanel }))
+)
+const SettingsView = lazy(() =>
+  import("@/components/settings/settings-view").then((m) => ({ default: m.SettingsView }))
+)
+const SkillsSection = lazy(() =>
+  import("@/components/settings/sections/skills-section").then((m) => ({ default: m.SkillsSection }))
+)
+const SourcesView = lazy(() =>
+  import("@/components/sources/sources-view").then((m) => ({ default: m.SourcesView }))
+)
+const ReviewView = lazy(() =>
+  import("@/components/review/review-view").then((m) => ({ default: m.ReviewView }))
+)
+const LintView = lazy(() =>
+  import("@/components/lint/lint-view").then((m) => ({ default: m.LintView }))
+)
+const SearchView = lazy(() =>
+  import("@/components/search/search-view").then((m) => ({ default: m.SearchView }))
+)
+const GraphView = lazy(() =>
+  import("@/components/graph/graph-view").then((m) => ({ default: m.GraphView }))
+)
+const PreviewPanel = lazy(() =>
+  import("./preview-panel").then((m) => ({ default: m.PreviewPanel }))
+)
+
+function ViewFallback() {
+  return (
+    <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+      Loading…
+    </div>
+  )
+}
 
 export function ContentArea() {
   const activeView = useWikiStore((s) => s.activeView)
@@ -27,16 +54,20 @@ export function ContentArea() {
   // not wait for the effect above and briefly render an empty content area.
   if (hasMountedSources || activeView === "sources") {
     return (
-      <>
+      <Suspense fallback={<ViewFallback />}>
         <div className={activeView === "sources" ? "h-full" : "hidden"}>
           <SourcesView />
         </div>
         {activeView !== "sources" && <ActiveContent activeView={activeView} />}
-      </>
+      </Suspense>
     )
   }
 
-  return <ActiveContent activeView={activeView} />
+  return (
+    <Suspense fallback={<ViewFallback />}>
+      <ActiveContent activeView={activeView} />
+    </Suspense>
+  )
 }
 
 function ActiveContent({

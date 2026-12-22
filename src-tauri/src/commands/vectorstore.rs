@@ -1,14 +1,9 @@
-use arrow_array::{
-    ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, StringArray,
-    UInt32Array,
-};
-use arrow_schema::{DataType, Field, Schema};
-use chrono::Duration;
-use lancedb::connect;
-use lancedb::query::{ExecutableQuery, QueryBase};
-use lancedb::table::{CompactionOptions, OptimizeAction};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::panic_guard::run_guarded_async;
@@ -45,12 +40,39 @@ pub struct ChunkUpsertInput {
     pub embedding: Vec<f32>,
 }
 
-fn db_path(project_path: &str) -> String {
-    format!("{}/.llm-wiki/lancedb", project_path.replace('\\', "/"))
+#[derive(Debug, Clone)]
+struct CachedChunkRow {
+    chunk_id: String,
+    page_id: String,
+    chunk_index: u32,
+    chunk_text: String,
+    heading_path: String,
+    vector: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedV2Store {
+    dim: usize,
+    rows: Vec<CachedChunkRow>,
+}
+
+const MAX_PAGE_ID_CHARS: usize = 256;
+static VECTORSTORE_V2_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>> =
+    OnceLock::new();
+static V2_CACHE: OnceLock<Mutex<HashMap<String, Arc<CachedV2Store>>>> = OnceLock::new();
+
+fn db_file_path(project_path: &str) -> PathBuf {
+    Path::new(project_path)
+        .join(".llm-wiki")
+        .join("vectors.db")
+}
+
+fn cache_key(project_path: &str) -> String {
+    project_path.replace('\\', "/")
 }
 
 fn vectorstore_v2_lock(project_path: &str) -> Arc<tokio::sync::RwLock<()>> {
-    let key = db_path(project_path);
+    let key = cache_key(project_path);
     let locks = VECTORSTORE_V2_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = locks.lock().expect("vectorstore lock map poisoned");
     locks
@@ -59,22 +81,178 @@ fn vectorstore_v2_lock(project_path: &str) -> Arc<tokio::sync::RwLock<()>> {
         .clone()
 }
 
-/// v1 (legacy) table name. One row per page.
-const TABLE_V1: &str = "wiki_vectors";
-/// v2 (current) table name. One row per CHUNK — a page is typically
-/// represented by multiple rows sharing the same `page_id`.
-const TABLE_V2: &str = "wiki_chunks_v2";
-const MAX_PAGE_ID_CHARS: usize = 256;
-static VECTORSTORE_V2_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>> =
-    OnceLock::new();
+fn invalidate_v2_cache(project_path: &str) {
+    let key = cache_key(project_path);
+    if let Some(cache) = V2_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove(&key);
+        }
+    }
+}
+
+fn open_db(project_path: &str) -> Result<Connection, String> {
+    let path = db_file_path(project_path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("DB dir create error: {e}"))?;
+    }
+    let conn = Connection::open(&path).map_err(|e| format!("DB connect error: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         CREATE TABLE IF NOT EXISTS wiki_vectors_v1 (
+             page_id TEXT PRIMARY KEY,
+             dim INTEGER NOT NULL,
+             vector BLOB NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS wiki_chunks_v2 (
+             chunk_id TEXT PRIMARY KEY,
+             page_id TEXT NOT NULL,
+             chunk_index INTEGER NOT NULL,
+             chunk_text TEXT NOT NULL,
+             heading_path TEXT NOT NULL,
+             dim INTEGER NOT NULL,
+             vector BLOB NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_wiki_chunks_v2_page_id
+             ON wiki_chunks_v2(page_id);
+         CREATE TABLE IF NOT EXISTS vector_meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );",
+    )
+    .map_err(|e| format!("DB init error: {e}"))?;
+    maybe_import_lancedb_export(&conn, project_path);
+    Ok(conn)
+}
+
+#[derive(Deserialize)]
+struct LegacyExportChunk {
+    page_id: String,
+    chunk_index: u32,
+    #[serde(default)]
+    chunk_text: String,
+    #[serde(default)]
+    heading_path: String,
+    vector: Vec<f32>,
+}
+
+/// If a user exported legacy LanceDB vectors via `scripts/export_lancedb_vectors.py`
+/// into `.llm-wiki/lancedb_export.jsonl`, import them once automatically when v2 is empty.
+fn maybe_import_lancedb_export(conn: &Connection, project_path: &str) {
+    let export_path = Path::new(project_path)
+        .join(".llm-wiki")
+        .join("lancedb_export.jsonl");
+    if !export_path.is_file() {
+        return;
+    }
+    let already_imported: Option<String> = conn
+        .query_row(
+            "SELECT value FROM vector_meta WHERE key = 'lancedb_jsonl_imported'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if already_imported.is_some() {
+        return;
+    }
+    let existing_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM wiki_chunks_v2", [], |r| r.get(0))
+        .unwrap_or(0);
+    if existing_count > 0 {
+        return;
+    }
+    let Ok(file) = fs::File::open(&export_path) else {
+        return;
+    };
+    let reader = BufReader::new(file);
+    let mut imported = 0usize;
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return;
+    };
+    {
+        let Ok(mut stmt) = tx.prepare(
+            "INSERT OR REPLACE INTO wiki_chunks_v2
+             (chunk_id, page_id, chunk_index, chunk_text, heading_path, dim, vector)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        ) else {
+            return;
+        };
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<LegacyExportChunk>(trimmed) else {
+                continue;
+            };
+            if row.vector.is_empty() || validate_page_id_common(&row.page_id).is_err() {
+                continue;
+            }
+            let chunk_id = format!("{}#{}", row.page_id, row.chunk_index);
+            let blob = encode_f32_le(&row.vector);
+            if stmt
+                .execute(params![
+                    chunk_id,
+                    row.page_id,
+                    row.chunk_index,
+                    row.chunk_text,
+                    row.heading_path,
+                    row.vector.len() as i64,
+                    blob
+                ])
+                .is_ok()
+            {
+                imported += 1;
+            }
+        }
+    }
+    if imported > 0 {
+        let _ = tx.execute(
+            "INSERT OR REPLACE INTO vector_meta (key, value) VALUES ('lancedb_jsonl_imported', ?1)",
+            params![imported.to_string()],
+        );
+        if tx.commit().is_ok() {
+            eprintln!(
+                "[vectorstore] auto-imported {imported} legacy LanceDB chunks for {project_path}"
+            );
+        }
+    }
+}
+
+fn encode_f32_le(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+    if bytes.len() % 4 != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    out
+}
+
+#[inline]
+fn squared_l2_distance(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = x - y;
+        sum += d * d;
+    }
+    sum
+}
 
 /// Validate page_id to prevent filter/path injection without rejecting
-/// legitimate Unicode wiki filenames. Page ids are wiki-relative paths without
-/// `.md`; CJK letters, spaces, forward slashes, and punctuation such as `·` /
-/// `：` / `（` are valid. Quotes and backslashes remain unsafe because we
-/// interpolate page_id into LanceDB filters (`page_id = '...'`).
-/// Format/invisible characters are rejected so visually identical ids cannot
-/// differ only by soft hyphen, zero-width, bidi, tag, or separator characters.
+/// legitimate Unicode wiki filenames.
 fn validate_page_id_common(page_id: &str) -> Result<(), String> {
     if page_id.is_empty() {
         return Err("Invalid page_id: empty or too long".to_string());
@@ -113,40 +291,92 @@ fn is_disallowed_page_id_char(c: char) -> bool {
         )
 }
 
-/// Keep the v1 call site explicit while sharing the same page id contract.
 fn validate_page_id(page_id: &str) -> Result<(), String> {
     validate_page_id_common(page_id)
 }
 
-fn make_schema(dim: i32) -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("page_id", DataType::Utf8, false),
-        Field::new(
-            "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
-            false,
-        ),
-    ]))
+pub(crate) fn validate_page_id_for_v2(page_id: &str) -> Result<(), String> {
+    validate_page_id_common(page_id)
 }
 
-fn make_batch(
-    schema: Arc<Schema>,
-    page_id: &str,
-    embedding: Vec<f32>,
-    dim: i32,
-) -> Result<RecordBatch, String> {
-    let ids: ArrayRef = Arc::new(StringArray::from(vec![page_id]));
-    let values = Float32Array::from(embedding);
-    let vector: ArrayRef = Arc::new(FixedSizeListArray::new(
-        Arc::new(Field::new("item", DataType::Float32, true)),
-        dim,
-        Arc::new(values),
-        None,
-    ));
-    RecordBatch::try_new(schema, vec![ids, vector]).map_err(|e| format!("Batch error: {e}"))
+fn load_v2_cache(project_path: &str) -> Result<Arc<CachedV2Store>, String> {
+    let key = cache_key(project_path);
+    let cache = V2_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+
+    let db_path = db_file_path(project_path);
+    if !db_path.is_file() {
+        // Also check if an export JSONL exists to trigger automatic import.
+        let export_path = Path::new(project_path)
+            .join(".llm-wiki")
+            .join("lancedb_export.jsonl");
+        if !export_path.is_file() {
+            return Ok(Arc::new(CachedV2Store {
+                dim: 0,
+                rows: Vec::new(),
+            }));
+        }
+    }
+
+    let conn = open_db(project_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_id, page_id, chunk_index, chunk_text, heading_path, dim, vector
+             FROM wiki_chunks_v2",
+        )
+        .map_err(|e| format!("Query error: {e}"))?;
+
+    let mut rows = Vec::new();
+    let mut dim = 0usize;
+    let iter = stmt
+        .query_map([], |row| {
+            let chunk_id: String = row.get(0)?;
+            let page_id: String = row.get(1)?;
+            let chunk_index: u32 = row.get(2)?;
+            let chunk_text: String = row.get(3)?;
+            let heading_path: String = row.get(4)?;
+            let row_dim: i64 = row.get(5)?;
+            let blob: Vec<u8> = row.get(6)?;
+            Ok((chunk_id, page_id, chunk_index, chunk_text, heading_path, row_dim, blob))
+        })
+        .map_err(|e| format!("Query map error: {e}"))?;
+
+    for item in iter {
+        let (chunk_id, page_id, chunk_index, chunk_text, heading_path, row_dim, blob) =
+            item.map_err(|e| format!("Row decode error: {e}"))?;
+        let vector = decode_f32_le(&blob);
+        if vector.is_empty() {
+            continue;
+        }
+        if dim == 0 {
+            dim = row_dim.max(0) as usize;
+        }
+        rows.push(CachedChunkRow {
+            chunk_id,
+            page_id,
+            chunk_index,
+            chunk_text,
+            heading_path,
+            vector,
+        });
+    }
+
+    let store = Arc::new(CachedV2Store { dim, rows });
+    if let Ok(mut guard) = cache.lock() {
+        // Cap cached projects to keep memory bounded in multi-project workflows.
+        if guard.len() >= 16 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&store));
+    }
+    Ok(store)
 }
 
-/// Upsert a page embedding into LanceDB
+/// Upsert a page embedding into v1 table
 #[tauri::command]
 pub async fn vector_upsert(
     project_path: String,
@@ -155,56 +385,27 @@ pub async fn vector_upsert(
 ) -> Result<(), String> {
     run_guarded_async("vector_upsert", async move {
         validate_page_id(&page_id)?;
-
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let dim = embedding.len() as i32;
-        let schema = make_schema(dim);
-        let batch = make_batch(schema.clone(), &page_id, embedding, dim)?;
-        let data = vec![batch];
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if tables.contains(&TABLE_V1.to_string()) {
-            let table = db
-                .open_table(TABLE_V1)
-                .execute()
-                .await
-                .map_err(|e| format!("Open table error: {e}"))?;
-
-            // Delete existing entry then add new one
-            if let Err(e) = table.delete(&format!("page_id = '{}'", page_id)).await {
-                eprintln!(
-                    "[vectorstore] Warning: delete before upsert failed for '{}': {}",
-                    page_id, e
-                );
-            }
-
-            table
-                .add(data)
-                .execute()
-                .await
-                .map_err(|e| format!("Add error: {e}"))?;
-        } else {
-            db.create_table(TABLE_V1, data)
-                .execute()
-                .await
-                .map_err(|e| format!("Create table error: {e}"))?;
+        if embedding.is_empty() {
+            return Err("Embedding cannot be empty".to_string());
         }
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let conn = open_db(&project_path)?;
+            let blob = encode_f32_le(&embedding);
+            conn.execute(
+                "INSERT OR REPLACE INTO wiki_vectors_v1 (page_id, dim, vector)
+                 VALUES (?1, ?2, ?3)",
+                params![page_id, embedding.len() as i64, blob],
+            )
+            .map_err(|e| format!("Upsert error: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Search for similar pages by embedding vector
+/// Search for similar pages by embedding vector (v1)
 #[tauri::command]
 pub async fn vector_search(
     project_path: String,
@@ -212,251 +413,97 @@ pub async fn vector_search(
     top_k: usize,
 ) -> Result<Vec<VectorSearchResult>, String> {
     run_guarded_async("vector_search", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V1.to_string()) {
+        if query_embedding.is_empty() || top_k == 0 {
             return Ok(vec![]);
         }
-
-        let table = db
-            .open_table(TABLE_V1)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        let results_stream = table
-            .vector_search(query_embedding)
-            .map_err(|e| format!("Search error: {e}"))?
-            .limit(top_k)
-            .execute()
-            .await
-            .map_err(|e| format!("Execute search error: {e}"))?;
-
-        let mut search_results = Vec::new();
-
-        use futures::TryStreamExt;
-        let batches: Vec<RecordBatch> = results_stream
-            .try_collect()
-            .await
-            .map_err(|e| format!("Collect error: {e}"))?;
-
-        for batch in &batches {
-            let ids = batch
-                .column_by_name("page_id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("Missing page_id column")?;
-
-            let distances = batch
-                .column_by_name("_distance")
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
-                .ok_or("Missing _distance column")?;
-
-            for i in 0..batch.num_rows() {
-                let page_id = ids.value(i).to_string();
-                let distance = distances.value(i);
-                let score = 1.0 / (1.0 + distance);
-                search_results.push(VectorSearchResult { page_id, score });
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(vec![]);
             }
-        }
+            let conn = open_db(&project_path)?;
+            let mut stmt = conn
+                .prepare("SELECT page_id, vector FROM wiki_vectors_v1 WHERE dim = ?1")
+                .map_err(|e| format!("Search query error: {e}"))?;
 
-        Ok(search_results)
+            let mut scored = Vec::new();
+            let iter = stmt
+                .query_map(params![query_embedding.len() as i64], |row| {
+                    let page_id: String = row.get(0)?;
+                    let blob: Vec<u8> = row.get(1)?;
+                    Ok((page_id, blob))
+                })
+                .map_err(|e| format!("Search execute error: {e}"))?;
+
+            for item in iter {
+                let (page_id, blob) = item.map_err(|e| format!("Row read error: {e}"))?;
+                let vec = decode_f32_le(&blob);
+                if vec.len() != query_embedding.len() {
+                    continue;
+                }
+                let dist = squared_l2_distance(&query_embedding, &vec);
+                let score = 1.0 / (1.0 + dist);
+                scored.push(VectorSearchResult { page_id, score });
+            }
+
+            scored.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.page_id.cmp(&b.page_id))
+            });
+            scored.truncate(top_k);
+            Ok(scored)
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Delete a page from the vector index
+/// Delete a page from the v1 vector index
 #[tauri::command]
 pub async fn vector_delete(project_path: String, page_id: String) -> Result<(), String> {
     run_guarded_async("vector_delete", async move {
         validate_page_id(&page_id)?;
-
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V1.to_string()) {
-            return Ok(());
-        }
-
-        let table = db
-            .open_table(TABLE_V1)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        table
-            .delete(&format!("page_id = '{}'", page_id))
-            .await
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(());
+            }
+            let conn = open_db(&project_path)?;
+            conn.execute(
+                "DELETE FROM wiki_vectors_v1 WHERE page_id = ?1",
+                params![page_id],
+            )
             .map_err(|e| format!("Delete error: {e}"))?;
-
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Get count of indexed vectors
+/// Get count of indexed v1 vectors
 #[tauri::command]
 pub async fn vector_count(project_path: String) -> Result<usize, String> {
     run_guarded_async("vector_count", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V1.to_string()) {
-            return Ok(0);
-        }
-
-        let table = db
-            .open_table(TABLE_V1)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        let count = table
-            .count_rows(None)
-            .await
-            .map_err(|e| format!("Count error: {e}"))?;
-
-        Ok(count)
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(0);
+            }
+            let conn = open_db(&project_path)?;
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM wiki_vectors_v1", [], |r| r.get(0))
+                .map_err(|e| format!("Count error: {e}"))?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// v2 chunk-level vector store
-//
-// Each row is one CHUNK of a wiki page. Multiple rows per page are the
-// common case. The v2 schema:
-//
-//   chunk_id      Utf8       "${page_id}#${chunk_index}"   (debug-only; we
-//                                                          never filter on
-//                                                          this — all
-//                                                          mutations scope
-//                                                          by page_id)
-//   page_id       Utf8       which page this chunk belongs to
-//   chunk_index   UInt32     0-based position within the page
-//   chunk_text    Utf8       raw chunk content (for UI re-ranking + showing
-//                            "matched in this section")
-//   heading_path  Utf8       breadcrumb ("## A > ### B") — empty string when
-//                            the chunk lives above any heading
-//   vector        FixedSizeList<Float32, dim>
-//
-// Upsert semantics: we DELETE every row with the target page_id and then
-// ADD all the new chunks in one batch. Chunk indexes may shift when a
-// page is re-ingested (content shrinks / grows / re-splits), so we never
-// try to match-and-update by chunk_id — the clean-slate replace is both
-// simpler and always correct.
-//
-// Search returns top-K CHUNKS. The TS layer aggregates to per-page scores
-// (max + weighted tail) for the existing page-oriented retrieval API,
-// plus exposes the chunk metadata for a future "matched in X section" UI.
-// ──────────────────────────────────────────────────────────────────────────
-
-pub(crate) fn validate_page_id_for_v2(page_id: &str) -> Result<(), String> {
-    validate_page_id_common(page_id)
-}
-
-fn make_schema_v2(dim: i32) -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("chunk_id", DataType::Utf8, false),
-        Field::new("page_id", DataType::Utf8, false),
-        Field::new("chunk_index", DataType::UInt32, false),
-        Field::new("chunk_text", DataType::Utf8, false),
-        Field::new("heading_path", DataType::Utf8, false),
-        Field::new(
-            "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
-            false,
-        ),
-    ]))
-}
-
-fn make_batch_v2(
-    schema: Arc<Schema>,
-    page_id: &str,
-    chunks: &[ChunkUpsertInput],
-    dim: i32,
-) -> Result<RecordBatch, String> {
-    let mut chunk_ids: Vec<String> = Vec::with_capacity(chunks.len());
-    let mut page_ids: Vec<String> = Vec::with_capacity(chunks.len());
-    let mut indexes: Vec<u32> = Vec::with_capacity(chunks.len());
-    let mut texts: Vec<String> = Vec::with_capacity(chunks.len());
-    let mut heading_paths: Vec<String> = Vec::with_capacity(chunks.len());
-    let mut flat_vectors: Vec<f32> = Vec::with_capacity(chunks.len() * dim as usize);
-
-    for c in chunks {
-        if c.embedding.len() as i32 != dim {
-            return Err(format!(
-                "Chunk #{} has embedding dim {} but batch dim is {}",
-                c.chunk_index,
-                c.embedding.len(),
-                dim
-            ));
-        }
-        chunk_ids.push(format!("{}#{}", page_id, c.chunk_index));
-        page_ids.push(page_id.to_string());
-        indexes.push(c.chunk_index);
-        texts.push(c.chunk_text.clone());
-        heading_paths.push(c.heading_path.clone());
-        flat_vectors.extend_from_slice(&c.embedding);
-    }
-
-    let chunk_ids_arr: ArrayRef = Arc::new(StringArray::from(chunk_ids));
-    let page_ids_arr: ArrayRef = Arc::new(StringArray::from(page_ids));
-    let indexes_arr: ArrayRef = Arc::new(UInt32Array::from(indexes));
-    let texts_arr: ArrayRef = Arc::new(StringArray::from(texts));
-    let heading_paths_arr: ArrayRef = Arc::new(StringArray::from(heading_paths));
-
-    let values = Float32Array::from(flat_vectors);
-    let vector_arr: ArrayRef = Arc::new(FixedSizeListArray::new(
-        Arc::new(Field::new("item", DataType::Float32, true)),
-        dim,
-        Arc::new(values),
-        None,
-    ));
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            chunk_ids_arr,
-            page_ids_arr,
-            indexes_arr,
-            texts_arr,
-            heading_paths_arr,
-            vector_arr,
-        ],
-    )
-    .map_err(|e| format!("Batch error: {e}"))
-}
-
-/// Upsert a batch of chunks for a single page. Existing chunks for this
-/// page are deleted first so the on-disk state reflects the latest split.
-/// An empty `chunks` argument is a no-op — it does NOT clear the page's
-/// existing index (for that, call `vector_delete_page` explicitly), so
-/// transient ingest failures don't nuke previously-good embeddings.
+/// Upsert a batch of chunks for a single page (v2).
 #[tauri::command]
 pub async fn vector_upsert_chunks(
     project_path: String,
@@ -484,7 +531,7 @@ async fn vector_upsert_chunks_inner(
     chunks: Vec<ChunkUpsertInput>,
     revision: Option<&str>,
 ) -> Result<(), String> {
-    validate_page_id_for_v2(&page_id)?;
+    validate_page_id_for_v2(page_id)?;
     let lock = vectorstore_v2_lock(project_path);
     let _guard = lock.write().await;
 
@@ -492,47 +539,63 @@ async fn vector_upsert_chunks_inner(
         return Ok(());
     }
 
-    let dim = chunks[0].embedding.len() as i32;
+    let dim = chunks[0].embedding.len();
     if dim == 0 {
         return Err("Chunk #0 has empty embedding".to_string());
     }
-
-    let db = connect(&db_path(project_path))
-        .execute()
-        .await
-        .map_err(|e| format!("DB connect error: {e}"))?;
-
-    let schema = make_schema_v2(dim);
-    let batch = make_batch_v2(schema.clone(), &page_id, &chunks, dim)?;
-    let tables = db
-        .table_names()
-        .execute()
-        .await
-        .map_err(|e| format!("List tables error: {e}"))?;
-
-    if tables.contains(&TABLE_V2.to_string()) {
-        let table = db
-            .open_table(TABLE_V2)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        let data = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        let mut merge = table.merge_insert(&["chunk_id"]);
-        merge
-            .when_matched_update_all(None)
-            .when_not_matched_insert_all()
-            .when_not_matched_by_source_delete(Some(format!("page_id = '{}'", page_id)));
-        merge
-            .execute(Box::new(data))
-            .await
-            .map_err(|e| format!("Atomic page upsert failed: {e}"))?;
-    } else {
-        db.create_table(TABLE_V2, vec![batch])
-            .execute()
-            .await
-            .map_err(|e| format!("Create table error: {e}"))?;
+    for c in &chunks {
+        if c.embedding.len() != dim {
+            return Err(format!(
+                "Chunk #{} has embedding dim {} but batch dim is {}",
+                c.chunk_index,
+                c.embedding.len(),
+                dim
+            ));
+        }
     }
+
+    let project_path_owned = project_path.to_string();
+    let page_id_owned = page_id.to_string();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut conn = open_db(&project_path_owned)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Transaction begin error: {e}"))?;
+        tx.execute(
+            "DELETE FROM wiki_chunks_v2 WHERE page_id = ?1",
+            params![page_id_owned],
+        )
+        .map_err(|e| format!("Delete old chunks error: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO wiki_chunks_v2
+                     (chunk_id, page_id, chunk_index, chunk_text, heading_path, dim, vector)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| format!("Prepare insert error: {e}"))?;
+            for c in &chunks {
+                let chunk_id = format!("{}#{}", page_id_owned, c.chunk_index);
+                let blob = encode_f32_le(&c.embedding);
+                stmt.execute(params![
+                    chunk_id,
+                    page_id_owned,
+                    c.chunk_index,
+                    c.chunk_text,
+                    c.heading_path,
+                    dim as i64,
+                    blob
+                ])
+                .map_err(|e| format!("Insert chunk error: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Atomic page upsert commit failed: {e}"))?;
+        invalidate_v2_cache(&project_path_owned);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
 
     if let Some(fingerprint) = revision {
         if let Err(err) = super::page_embedding::save_revision(project_path, page_id, fingerprint) {
@@ -558,32 +621,29 @@ pub(crate) async fn vector_page_revision_match(
         return Ok(None);
     }
 
-    let db = connect(&db_path(project_path))
-        .execute()
-        .await
-        .map_err(|e| format!("DB connect error: {e}"))?;
-    let tables = db
-        .table_names()
-        .execute()
-        .await
-        .map_err(|e| format!("List tables error: {e}"))?;
-    if !tables.contains(&TABLE_V2.to_string()) {
-        return Ok(None);
-    }
-    let count = db
-        .open_table(TABLE_V2)
-        .execute()
-        .await
-        .map_err(|e| format!("Open table error: {e}"))?
-        .count_rows(Some(format!("page_id = '{}'", page_id)))
-        .await
-        .map_err(|e| format!("Count page chunks error: {e}"))?;
+    let project_path_owned = project_path.to_string();
+    let page_id_owned = page_id.to_string();
+    let count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        if !db_file_path(&project_path_owned).is_file() {
+            return Ok(0);
+        }
+        let conn = open_db(&project_path_owned)?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM wiki_chunks_v2 WHERE page_id = ?1",
+                params![page_id_owned],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Count page chunks error: {e}"))?;
+        Ok(count.max(0) as usize)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+
     Ok((count > 0).then_some(count))
 }
 
-/// Top-K chunk search. Returns every matching chunk's metadata + score
-/// (1 / (1 + distance), matching v1's convention for drop-in replacement
-/// at the TS layer). TS is responsible for grouping by page_id.
+/// Top-K chunk search using in-memory cached SQLite chunks.
 #[tauri::command]
 pub async fn vector_search_chunks(
     project_path: String,
@@ -591,91 +651,65 @@ pub async fn vector_search_chunks(
     top_k: usize,
 ) -> Result<Vec<ChunkSearchResult>, String> {
     run_guarded_async("vector_search_chunks", async move {
+        if query_embedding.is_empty() || top_k == 0 {
+            return Ok(vec![]);
+        }
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.read().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
+        let store = tokio::task::spawn_blocking(move || load_v2_cache(&project_path))
             .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
+            .map_err(|e| format!("Task join error: {e}"))??;
 
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V2.to_string()) {
+        if store.rows.is_empty() {
             return Ok(vec![]);
         }
-
-        let table = db
-            .open_table(TABLE_V2)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        let results_stream = table
-            .vector_search(query_embedding)
-            .map_err(|e| format!("Search error: {e}"))?
-            .limit(top_k)
-            .execute()
-            .await
-            .map_err(|e| format!("Execute search error: {e}"))?;
-
-        use futures::TryStreamExt;
-        let batches: Vec<RecordBatch> = results_stream
-            .try_collect()
-            .await
-            .map_err(|e| format!("Collect error: {e}"))?;
-
-        let mut out: Vec<ChunkSearchResult> = Vec::new();
-        for batch in &batches {
-            let chunk_ids = batch
-                .column_by_name("chunk_id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("Missing chunk_id column")?;
-            let page_ids = batch
-                .column_by_name("page_id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("Missing page_id column")?;
-            let chunk_indexes = batch
-                .column_by_name("chunk_index")
-                .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
-                .ok_or("Missing chunk_index column")?;
-            let chunk_texts = batch
-                .column_by_name("chunk_text")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("Missing chunk_text column")?;
-            let heading_paths = batch
-                .column_by_name("heading_path")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("Missing heading_path column")?;
-            let distances = batch
-                .column_by_name("_distance")
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
-                .ok_or("Missing _distance column")?;
-
-            for i in 0..batch.num_rows() {
-                let distance = distances.value(i);
-                out.push(ChunkSearchResult {
-                    chunk_id: chunk_ids.value(i).to_string(),
-                    page_id: page_ids.value(i).to_string(),
-                    chunk_index: chunk_indexes.value(i),
-                    chunk_text: chunk_texts.value(i).to_string(),
-                    heading_path: heading_paths.value(i).to_string(),
-                    score: 1.0 / (1.0 + distance),
-                });
-            }
+        if store.dim != 0 && store.dim != query_embedding.len() {
+            return Err(format!(
+                "Query embedding dim {} does not match index dim {}",
+                query_embedding.len(),
+                store.dim
+            ));
         }
+
+        let mut scored: Vec<(f32, usize)> = Vec::with_capacity(store.rows.len());
+        for (idx, row) in store.rows.iter().enumerate() {
+            if row.vector.len() != query_embedding.len() {
+                continue;
+            }
+            let dist = squared_l2_distance(&query_embedding, &row.vector);
+            let score = 1.0 / (1.0 + dist);
+            scored.push((score, idx));
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| store.rows[a.1].chunk_id.cmp(&store.rows[b.1].chunk_id))
+        });
+        scored.truncate(top_k);
+
+        let out = scored
+            .into_iter()
+            .map(|(score, idx)| {
+                let row = &store.rows[idx];
+                ChunkSearchResult {
+                    chunk_id: row.chunk_id.clone(),
+                    page_id: row.page_id.clone(),
+                    chunk_index: row.chunk_index,
+                    chunk_text: row.chunk_text.clone(),
+                    heading_path: row.heading_path.clone(),
+                    score,
+                }
+            })
+            .collect();
 
         Ok(out)
     })
     .await
 }
 
-/// Delete every chunk belonging to a page. Used when a source document
-/// is removed, or before a full re-embed of a page whose content shrank.
+/// Delete every chunk belonging to a page.
 #[tauri::command]
 pub async fn vector_delete_page(project_path: String, page_id: String) -> Result<(), String> {
     run_guarded_async("vector_delete_page", async move {
@@ -683,245 +717,144 @@ pub async fn vector_delete_page(project_path: String, page_id: String) -> Result
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.write().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V2.to_string()) {
-            return Ok(());
-        }
-
-        let table = db
-            .open_table(TABLE_V2)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        table
-            .delete(&format!("page_id = '{}'", page_id))
-            .await
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(());
+            }
+            let conn = open_db(&project_path)?;
+            conn.execute(
+                "DELETE FROM wiki_chunks_v2 WHERE page_id = ?1",
+                params![page_id],
+            )
             .map_err(|e| format!("Delete error: {e}"))?;
-
-        Ok(())
+            invalidate_v2_cache(&project_path);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Total chunk count in the v2 table (not pages — chunks). Useful for
-/// "vector index has N chunks" status text.
+/// Total chunk count in the v2 table.
 #[tauri::command]
 pub async fn vector_count_chunks(project_path: String) -> Result<usize, String> {
     run_guarded_async("vector_count_chunks", async move {
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.read().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V2.to_string()) {
-            return Ok(0);
-        }
-
-        let table = db
-            .open_table(TABLE_V2)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        let count = table
-            .count_rows(None)
-            .await
-            .map_err(|e| format!("Count error: {e}"))?;
-
-        Ok(count)
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                let export_path = Path::new(&project_path)
+                    .join(".llm-wiki")
+                    .join("lancedb_export.jsonl");
+                if !export_path.is_file() {
+                    return Ok(0);
+                }
+            }
+            let conn = open_db(&project_path)?;
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM wiki_chunks_v2", [], |r| r.get(0))
+                .map_err(|e| format!("Count error: {e}"))?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Drop the v2 chunk table entirely. Used by Settings → Embedding
-/// "Re-index all pages" so a rebuild reflects the current wiki tree
-/// exactly and removes chunks for deleted/renamed pages.
+/// Clear the v2 chunk table entirely.
 #[tauri::command]
 pub async fn vector_clear_chunks(project_path: String) -> Result<(), String> {
     run_guarded_async("vector_clear_chunks", async move {
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.write().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V2.to_string()) {
-            return Ok(());
-        }
-
-        db.drop_table(TABLE_V2, &[])
-            .await
-            .map_err(|e| format!("Drop chunk table error: {e}"))?;
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                invalidate_v2_cache(&project_path);
+                return Ok(());
+            }
+            let conn = open_db(&project_path)?;
+            conn.execute("DELETE FROM wiki_chunks_v2", [])
+                .map_err(|e| format!("Clear chunk table error: {e}"))?;
+            invalidate_v2_cache(&project_path);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Compact the v2 chunk table and prune old LanceDB versions after bulk
-/// embedding writes. This is intentionally a separate best-effort command so
-/// an already-successful rebuild is not reported as failed if maintenance hits
-/// a platform-specific LanceDB error.
+/// Compact the SQLite WAL and vacuum storage after bulk embedding writes.
 #[tauri::command]
 pub async fn vector_optimize_chunks(project_path: String) -> Result<(), String> {
     run_guarded_async("vector_optimize_chunks", async move {
         let lock = vectorstore_v2_lock(&project_path);
         let _guard = lock.write().await;
 
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V2.to_string()) {
-            return Ok(());
-        }
-
-        let table = db
-            .open_table(TABLE_V2)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        table
-            .optimize(OptimizeAction::Compact {
-                options: CompactionOptions::default(),
-                remap_options: None,
-            })
-            .await
-            .map_err(|e| format!("Compact chunks error: {e}"))?;
-
-        table
-            .optimize(OptimizeAction::Prune {
-                // Keep only versions older than the current table snapshot.
-                // We deliberately leave `delete_unverified` disabled because
-                // users may run multiple app instances against the same
-                // project, and LanceDB documents forced unverified deletion as
-                // unsafe under concurrent cross-process access.
-                older_than: Some(Duration::try_seconds(0).expect("valid duration")),
-                delete_unverified: Some(false),
-                error_if_tagged_old_versions: Some(false),
-            })
-            .await
-            .map_err(|e| format!("Prune old chunk versions error: {e}"))?;
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(());
+            }
+            let conn = open_db(&project_path)?;
+            conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 VACUUM;
+                 ANALYZE;",
+            )
+            .map_err(|e| format!("Optimize chunks error: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Report whether the legacy per-page v1 table exists with any rows —
-/// the TS layer uses this to show a one-time "re-index to v2" prompt in
-/// Settings → Embedding after upgrading. Returns 0 when v1 is absent or
-/// empty; otherwise returns the row count.
+/// Report whether the legacy per-page v1 table exists with any rows.
 #[tauri::command]
 pub async fn vector_legacy_row_count(project_path: String) -> Result<usize, String> {
     run_guarded_async("vector_legacy_row_count", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V1.to_string()) {
-            return Ok(0);
-        }
-
-        let table = db
-            .open_table(TABLE_V1)
-            .execute()
-            .await
-            .map_err(|e| format!("Open table error: {e}"))?;
-
-        let count = table
-            .count_rows(None)
-            .await
-            .map_err(|e| format!("Count error: {e}"))?;
-
-        Ok(count)
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(0);
+            }
+            let conn = open_db(&project_path)?;
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM wiki_vectors_v1", [], |r| r.get(0))
+                .map_err(|e| format!("Count error: {e}"))?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
-/// Drop the legacy v1 table entirely. Called from Settings → Embedding
-/// after the user has re-indexed into v2 so the orphaned v1 table stops
-/// taking disk space. No-op if v1 isn't present.
+/// Drop the legacy v1 rows.
 #[tauri::command]
 pub async fn vector_drop_legacy(project_path: String) -> Result<(), String> {
     run_guarded_async("vector_drop_legacy", async move {
-        let db = connect(&db_path(&project_path))
-            .execute()
-            .await
-            .map_err(|e| format!("DB connect error: {e}"))?;
-
-        let tables = db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| format!("List tables error: {e}"))?;
-
-        if !tables.contains(&TABLE_V1.to_string()) {
-            return Ok(());
-        }
-
-        // LanceDB 0.27's drop_table takes (name, namespace) — we keep
-        // the default namespace by passing an empty slice.
-        db.drop_table(TABLE_V1, &[])
-            .await
-            .map_err(|e| format!("Drop table error: {e}"))?;
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            if !db_file_path(&project_path).is_file() {
+                return Ok(());
+            }
+            let conn = open_db(&project_path)?;
+            conn.execute("DELETE FROM wiki_vectors_v1", [])
+                .map_err(|e| format!("Drop legacy error: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     })
     .await
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // Tests
-//
-// These exercise the pure data-shape and upsert/search/delete contracts
-// of the v2 chunk store against a throwaway LanceDB instance per test.
-// The goal is to catch schema drift and misbehaving batch construction
-// early — they are NOT end-to-end tests of the embedding pipeline
-// (that lives on the TS side).
 // ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -929,12 +862,6 @@ mod tests_v2 {
     use super::*;
     use std::path::PathBuf;
 
-    /// Unique temp project dir per test. `tokio::test` runs tests in
-    /// parallel threads so wall-clock nanoseconds aren't sufficient — a
-    /// process-wide atomic counter guarantees uniqueness even when two
-    /// tests call this at the same tick. Not cleaned up on purpose:
-    /// LanceDB's internal file handles can linger briefly after `drop`
-    /// and aggressive removal introduces flaky failures on CI.
     fn tmp_project() -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -948,9 +875,6 @@ mod tests_v2 {
         p
     }
 
-    /// Deterministic toy embedding of fixed dim. Different seeds produce
-    /// different vectors so nearest-neighbour ordering is stable but
-    /// non-trivial.
     fn fake_embedding(seed: u32, dim: usize) -> Vec<f32> {
         (0..dim)
             .map(|i| {
@@ -969,17 +893,6 @@ mod tests_v2 {
                 embedding: fake_embedding(i, dim),
             })
             .collect()
-    }
-
-    fn chunk_table_version_count(project_path: &PathBuf) -> usize {
-        let versions_dir = project_path
-            .join(".llm-wiki")
-            .join("lancedb")
-            .join(format!("{TABLE_V2}.lance"))
-            .join("_versions");
-        std::fs::read_dir(versions_dir)
-            .map(|entries| entries.filter_map(Result::ok).count())
-            .unwrap_or(0)
     }
 
     #[test]
@@ -1060,8 +973,6 @@ mod tests_v2 {
 
     #[tokio::test]
     async fn v2_upsert_replaces_existing_chunks_for_page() {
-        // First insert 5 chunks, then re-upsert 2 — the final count
-        // should be 2, not 7 (old rows deleted before insert).
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
@@ -1122,7 +1033,8 @@ mod tests_v2 {
         let query = fake_embedding(1, 16);
         let results = vector_search_chunks(pp.clone(), query, 10).await.unwrap();
         assert!(!results.is_empty());
-        // Every result should carry page_id, chunk_id, chunk_text, heading_path.
+        assert_eq!(results[0].chunk_id, "page-a#1");
+        assert!((results[0].score - 1.0).abs() < 1e-5);
         for r in &results {
             assert_eq!(r.page_id, "page-a");
             assert!(r.chunk_id.starts_with("page-a#"));
@@ -1136,8 +1048,6 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // Upserting [] should succeed and NOT wipe existing rows — this
-        // is the "transient ingest failure shouldn't nuke index" contract.
         vector_upsert_chunks(pp.clone(), "page-a".into(), make_chunks("page-a", 3, 16))
             .await
             .unwrap();
@@ -1171,12 +1081,10 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // Delete on missing table: ok.
         vector_delete_page(pp.clone(), "never-existed".into())
             .await
             .unwrap();
 
-        // Insert + delete + delete again: ok.
         vector_upsert_chunks(pp.clone(), "page-a".into(), make_chunks("page-a", 2, 16))
             .await
             .unwrap();
@@ -1211,7 +1119,7 @@ mod tests_v2 {
     }
 
     #[tokio::test]
-    async fn v2_optimize_chunks_prunes_versions_and_preserves_rows() {
+    async fn v2_optimize_chunks_compacts_and_preserves_rows() {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
@@ -1224,18 +1132,8 @@ mod tests_v2 {
                 .unwrap();
         }
         assert_eq!(vector_count_chunks(pp.clone()).await.unwrap(), 12);
-        let versions_before = chunk_table_version_count(&p);
-        assert!(
-            versions_before > 1,
-            "expected multiple LanceDB versions before optimize"
-        );
 
         vector_optimize_chunks(pp.clone()).await.unwrap();
-        let versions_after = chunk_table_version_count(&p);
-        assert!(
-            versions_after < versions_before,
-            "expected optimize to prune old versions ({versions_before} -> {versions_after})"
-        );
         assert_eq!(vector_count_chunks(pp.clone()).await.unwrap(), 12);
     }
 
@@ -1244,7 +1142,6 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // First chunk sets dim=16; second chunk has dim=8 → should error.
         let bad = vec![
             ChunkUpsertInput {
                 chunk_index: 0,
@@ -1269,7 +1166,6 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // Quote would be a SQL-injection footgun for the delete filter.
         let result = vector_upsert_chunks(pp, "bad'; DROP".into(), make_chunks("x", 1, 16)).await;
         assert!(result.is_err());
     }
@@ -1279,7 +1175,6 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // v1 table doesn't exist in a fresh temp project.
         assert_eq!(vector_legacy_row_count(pp).await.unwrap(), 0);
     }
 
@@ -1288,15 +1183,12 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // Populate v1 via the legacy vector_upsert.
         vector_upsert(pp.clone(), "old-page".into(), fake_embedding(0, 16))
             .await
             .unwrap();
 
         let count = vector_legacy_row_count(pp.clone()).await.unwrap();
         assert_eq!(count, 1);
-
-        // v2 count is untouched.
         assert_eq!(vector_count_chunks(pp).await.unwrap(), 0);
     }
 
@@ -1330,7 +1222,6 @@ mod tests_v2 {
         let p = tmp_project();
         let pp = p.to_string_lossy().to_string();
 
-        // Should just return Ok(()), not error.
         vector_drop_legacy(pp).await.unwrap();
     }
 }

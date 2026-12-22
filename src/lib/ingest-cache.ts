@@ -1,5 +1,10 @@
+import { invoke } from "@tauri-apps/api/core"
 import { readFile, writeFile, fileExists } from "@/commands/fs"
 import { normalizePath, isAbsolutePath } from "@/lib/path-utils"
+
+function isTauriLedgerRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+}
 
 /**
  * SHA256-based ingest cache.
@@ -40,6 +45,15 @@ async function loadCache(projectPath: string): Promise<CacheData> {
 
 /** Source identities with a recorded successful ingest result. */
 export async function listIngestedSourceIdentities(projectPath: string): Promise<string[]> {
+  if (isTauriLedgerRuntime()) {
+    try {
+      return await invoke<string[]>("ledger_list_identities", {
+        projectPath: normalizePath(projectPath),
+      })
+    } catch {
+      // Fall back to JSON cache if the SQLite command is unavailable.
+    }
+  }
   const cache = await loadCache(projectPath)
   return Object.keys(cache.entries)
 }
@@ -64,16 +78,52 @@ async function saveCache(projectPath: string, cache: CacheData): Promise<void> {
  * them gave the preview panel a missing file, and the auto-save path then
  * materialized a `[Binary file: ...]` stub at the now-empty location.
  */
+/**
+ * Fast binary fingerprint check against the SQLite WAL ledger BEFORE running
+ * expensive extractors (MinerU / pdfium). Returns cached output file list when
+ * the raw source file bytes are unchanged and all output wiki pages still exist.
+ */
+export async function checkSourceFileIngestLedger(
+  projectPath: string,
+  sourceFileName: string,
+  sourceAbsPath: string,
+): Promise<string[] | null> {
+  if (!isTauriLedgerRuntime()) return null
+  try {
+    return await invoke<string[] | null>("ledger_check_source_file", {
+      projectPath: normalizePath(projectPath),
+      sourceIdentity: sourceFileName,
+      sourceAbsPath: normalizePath(sourceAbsPath),
+    })
+  } catch {
+    return null
+  }
+}
+
 export async function checkIngestCache(
   projectPath: string,
   sourceFileName: string,
   sourceContent: string,
+  sourceAbsPath?: string,
 ): Promise<string[] | null> {
+  const currentHash = await sha256(sourceContent)
+  if (isTauriLedgerRuntime()) {
+    try {
+      return await invoke<string[] | null>("ledger_check_content_hash", {
+        projectPath: normalizePath(projectPath),
+        sourceIdentity: sourceFileName,
+        contentSha256: currentHash,
+        sourceAbsPath: sourceAbsPath ? normalizePath(sourceAbsPath) : null,
+      })
+    } catch {
+      // Fall back to JSON cache below.
+    }
+  }
+
   const cache = await loadCache(projectPath)
   const entry = cache.entries[sourceFileName]
   if (!entry) return null
 
-  const currentHash = await sha256(sourceContent)
   if (entry.hash !== currentHash) return null
 
   const pp = normalizePath(projectPath)
@@ -106,9 +156,24 @@ export async function saveIngestCache(
   sourceFileName: string,
   sourceContent: string,
   filesWritten: string[],
+  sourceAbsPath?: string,
 ): Promise<void> {
-  const cache = await loadCache(projectPath)
   const hash = await sha256(sourceContent)
+  if (isTauriLedgerRuntime()) {
+    try {
+      await invoke<void>("ledger_save_record", {
+        projectPath: normalizePath(projectPath),
+        sourceIdentity: sourceFileName,
+        contentSha256: hash,
+        filesWritten,
+        sourceAbsPath: sourceAbsPath ? normalizePath(sourceAbsPath) : null,
+      })
+      return
+    } catch {
+      // Fall back to JSON cache below.
+    }
+  }
+  const cache = await loadCache(projectPath)
   const newEntries = { ...cache.entries }
   newEntries[sourceFileName] = {
     hash,
@@ -125,6 +190,17 @@ export async function removeFromIngestCache(
   projectPath: string,
   sourceFileName: string,
 ): Promise<void> {
+  if (isTauriLedgerRuntime()) {
+    try {
+      await invoke<void>("ledger_remove_record", {
+        projectPath: normalizePath(projectPath),
+        sourceIdentity: sourceFileName,
+      })
+      return
+    } catch {
+      // Fall back to JSON cache below.
+    }
+  }
   const cache = await loadCache(projectPath)
   const newEntries = { ...cache.entries }
   delete newEntries[sourceFileName]
@@ -138,9 +214,23 @@ export async function moveIngestCacheEntry(
   newSourceIdentity: string,
   movedFiles: ReadonlyMap<string, string> = new Map(),
 ): Promise<void> {
+  if (oldSourceIdentity === newSourceIdentity) return
+  if (isTauriLedgerRuntime()) {
+    try {
+      await invoke<void>("ledger_move_record", {
+        projectPath: normalizePath(projectPath),
+        oldSourceIdentity,
+        newSourceIdentity,
+        movedFiles: Object.fromEntries(movedFiles.entries()),
+      })
+      return
+    } catch {
+      // Fall back to JSON cache below.
+    }
+  }
   const cache = await loadCache(projectPath)
   const entry = cache.entries[oldSourceIdentity]
-  if (!entry || oldSourceIdentity === newSourceIdentity) return
+  if (!entry) return
   const migratedEntry: CacheEntry = {
     ...entry,
     filesWritten: entry.filesWritten.map((path) => movedFiles.get(path) ?? path),

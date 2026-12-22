@@ -173,10 +173,14 @@ function initialDraft(
     sourceWatchAllProjects,
     mineruEnabled: mineru.enabled,
     mineruBackend: mineru.backend || "cloud",
+    mineruCloudEndpoint: mineru.cloudEndpoint || "",
+    mineruCustomModelVersion: mineru.customModelVersion || "",
     mineruLocalEndpoint:
       mineru.localEndpoint || "http://127.0.0.1:8000",
     mineruLocalToken: mineru.localToken || "",
     mineruLocalBackend: mineru.localBackend || "hybrid-engine",
+    mineruCustomLocalBackend: mineru.customLocalBackend || "",
+    mineruLocalTier: mineru.localTier || "auto",
     mineruLocalEffort: mineru.localEffort || "medium",
     mineruLocalParseMethod: mineru.localParseMethod || "auto",
     mineruLocalLanguage: mineru.localLanguage || "ch",
@@ -184,6 +188,14 @@ function initialDraft(
     mineruLocalTableEnabled: mineru.localTableEnabled !== false,
     mineruLocalImageAnalysis: mineru.localImageAnalysis !== false,
     mineruLocalServerUrl: mineru.localServerUrl || "",
+    mineruCliCommand:
+      mineru.cliCommand || "mineru-kit parse {input} -o {output} --tier standard",
+    mineruExtraParamsJson: mineru.extraParams
+      ? JSON.stringify(mineru.extraParams, null, 2)
+      : "",
+    mineruCustomHeadersText: Object.entries(mineru.customHeaders ?? {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join("\n"),
     mineruToken: mineru.token,
     mineruModelVersion: mineru.modelVersion,
     apiEnabled: apiConfig.enabled,
@@ -434,12 +446,44 @@ export function SettingsView() {
       interval: Math.max(1, Math.min(1440, draft.scheduledImportInterval || 60)),
       lastScan: scheduledImportConfig.lastScan,
     }
+    let parsedMineruExtraParams: Record<string, unknown> | undefined
+    if (draft.mineruExtraParamsJson.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(draft.mineruExtraParamsJson.trim())
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          parsedMineruExtraParams = parsed as Record<string, unknown>
+        }
+      } catch {
+        // Keep previous invalid JSON untouched without crashing save
+      }
+    }
+    const parsedMineruHeaders: Record<string, string> = {}
+    for (const line of draft.mineruCustomHeadersText.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith("#")) continue
+      const sep = trimmed.indexOf(":")
+      if (sep <= 0) continue
+      const k = trimmed.slice(0, sep).trim()
+      const v = trimmed.slice(sep + 1).trim()
+      if (k && v) parsedMineruHeaders[k] = v
+    }
+
     const newMineruConfig = {
       enabled: draft.mineruEnabled,
       backend: draft.mineruBackend,
+      ...(draft.mineruCloudEndpoint.trim()
+        ? { cloudEndpoint: draft.mineruCloudEndpoint.trim() }
+        : {}),
+      ...(draft.mineruCustomModelVersion.trim()
+        ? { customModelVersion: draft.mineruCustomModelVersion.trim() }
+        : {}),
       localEndpoint: draft.mineruLocalEndpoint.trim(),
       localToken: draft.mineruLocalToken.trim(),
       localBackend: draft.mineruLocalBackend,
+      ...(draft.mineruCustomLocalBackend.trim()
+        ? { customLocalBackend: draft.mineruCustomLocalBackend.trim() }
+        : {}),
+      localTier: draft.mineruLocalTier,
       localEffort: draft.mineruLocalEffort,
       localParseMethod: draft.mineruLocalParseMethod,
       localLanguage: draft.mineruLocalLanguage.trim(),
@@ -447,6 +491,13 @@ export function SettingsView() {
       localTableEnabled: draft.mineruLocalTableEnabled,
       localImageAnalysis: draft.mineruLocalImageAnalysis,
       localServerUrl: draft.mineruLocalServerUrl.trim(),
+      ...(draft.mineruCliCommand.trim()
+        ? { cliCommand: draft.mineruCliCommand.trim() }
+        : {}),
+      ...(parsedMineruExtraParams ? { extraParams: parsedMineruExtraParams } : {}),
+      ...(Object.keys(parsedMineruHeaders).length > 0
+        ? { customHeaders: parsedMineruHeaders }
+        : {}),
       token: draft.mineruToken.trim(),
       modelVersion: draft.mineruModelVersion,
     }

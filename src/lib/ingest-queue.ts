@@ -59,6 +59,192 @@ interface ActiveIngestRun {
   completion: Promise<void>
 }
 
+export interface BackgroundQueueSummary {
+  activeProjects: number
+  pending: number
+  processing: number
+  failed: number
+}
+
+interface BackgroundProjectBucket {
+  projectId: string
+  projectPath: string
+  tasks: IngestTask[]
+  activeRuns: Map<string, ActiveIngestRun>
+  commitCoordinator: IngestCommitCoordinator
+  writeChain: Promise<void>
+  paused: boolean
+  completedSinceIdle: number
+}
+
+type BackgroundSummaryListener = (summary: BackgroundQueueSummary) => void
+
+let backgroundMultiProjectEnabled = false
+const backgroundQueues = new Map<string, BackgroundProjectBucket>()
+const backgroundSummaryListeners = new Set<BackgroundSummaryListener>()
+let backgroundScheduling = false
+let backgroundRoundRobinIndex = 0
+
+function totalBackgroundActiveRuns(): number {
+  let count = 0
+  for (const bucket of backgroundQueues.values()) {
+    count += bucket.activeRuns.size
+  }
+  return count
+}
+
+export function getBackgroundQueueSummary(): BackgroundQueueSummary {
+  let activeProjects = 0
+  let pending = 0
+  let processing = 0
+  let failed = 0
+  for (const bucket of backgroundQueues.values()) {
+    const p = bucket.tasks.filter((t) => t.status === "pending").length
+    const r = bucket.tasks.filter((t) => t.status === "processing").length
+    const f = bucket.tasks.filter((t) => t.status === "failed").length
+    if (p + r + f > 0) activeProjects += 1
+    pending += p
+    processing += r
+    failed += f
+  }
+  return { activeProjects, pending, processing, failed }
+}
+
+function notifyBackgroundSummaryListeners(): void {
+  const summary = getBackgroundQueueSummary()
+  for (const listener of backgroundSummaryListeners) {
+    try {
+      listener(summary)
+    } catch (err) {
+      console.warn("[Ingest Queue] Background summary subscriber failed:", err)
+    }
+  }
+}
+
+export function subscribeBackgroundIngestSummary(
+  listener: BackgroundSummaryListener,
+): () => void {
+  backgroundSummaryListeners.add(listener)
+  try {
+    listener(getBackgroundQueueSummary())
+  } catch (err) {
+    console.warn("[Ingest Queue] Background summary subscriber failed:", err)
+  }
+  return () => backgroundSummaryListeners.delete(listener)
+}
+
+export function setBackgroundMultiProjectIngestEnabled(enabled: boolean): void {
+  backgroundMultiProjectEnabled = enabled
+  if (enabled) {
+    void processBackgroundQueues()
+  }
+}
+
+export function isBackgroundMultiProjectIngestEnabled(): boolean {
+  return backgroundMultiProjectEnabled
+}
+
+export async function stopAllBackgroundQueues(): Promise<void> {
+  backgroundMultiProjectEnabled = false
+  const buckets = [...backgroundQueues.values()]
+  for (const bucket of buckets) {
+    for (const run of bucket.activeRuns.values()) {
+      run.controller.abort()
+      run.releaseCommitTurn()
+    }
+    const committing = [...bucket.activeRuns.values()].filter((r) => r.commitActive)
+    if (committing.length > 0) {
+      await Promise.allSettled(committing.map((r) => r.completion))
+    }
+    for (const task of bucket.tasks) {
+      if (task.status === "processing") task.status = "pending"
+    }
+    await saveBackgroundBucket(bucket)
+  }
+  backgroundQueues.clear()
+  notifyBackgroundSummaryListeners()
+}
+
+function saveBackgroundBucket(bucket: BackgroundProjectBucket): Promise<void> {
+  const toSave = bucket.tasks.filter((t) => t.status !== "done")
+  const snapshot = JSON.stringify(toSave, null, 2)
+  const op = bucket.writeChain.then(async () => {
+    try {
+      await writeFile(queueFilePath(bucket.projectPath), snapshot)
+    } catch {
+      // Best-effort persistence
+    }
+  })
+  bucket.writeChain = op.catch(() => {})
+  notifyBackgroundSummaryListeners()
+  return op
+}
+
+function getOrCreateBackgroundBucket(
+  projectId: string,
+  projectPath: string,
+): BackgroundProjectBucket {
+  const existing = backgroundQueues.get(projectId)
+  if (existing) {
+    existing.projectPath = normalizePath(projectPath)
+    return existing
+  }
+  const bucket: BackgroundProjectBucket = {
+    projectId,
+    projectPath: normalizePath(projectPath),
+    tasks: [],
+    activeRuns: new Map(),
+    commitCoordinator: new IngestCommitCoordinator(),
+    writeChain: Promise.resolve(),
+    paused: false,
+    completedSinceIdle: 0,
+  }
+  backgroundQueues.set(projectId, bucket)
+  return bucket
+}
+
+async function syncAndKickBackgroundProject(
+  projectId: string,
+  projectPath: string,
+): Promise<void> {
+  if (!backgroundMultiProjectEnabled || currentProjectId === projectId) return
+  const pp = normalizePath(projectPath)
+  const persisted = await loadQueue(pp, projectId)
+  if (!backgroundMultiProjectEnabled || currentProjectId === projectId) return
+  const bucket = getOrCreateBackgroundBucket(projectId, pp)
+  for (const diskTask of persisted) {
+    if (diskTask.projectId !== projectId || diskTask.status === "done") continue
+    const normalizedSource = normalizePath(diskTask.sourcePath)
+    const exists = bucket.tasks.find(
+      (t) => t.id === diskTask.id || normalizePath(t.sourcePath) === normalizedSource,
+    )
+    if (!exists) {
+      bucket.tasks.push({
+        ...diskTask,
+        status: diskTask.status === "processing" ? "pending" : diskTask.status,
+      })
+    } else if (
+      exists.status !== "processing" &&
+      !bucket.activeRuns.has(exists.id) &&
+      diskTask.status === "pending"
+    ) {
+      exists.status = "pending"
+      exists.error = null
+      exists.retryCount = 0
+      exists.folderContext = diskTask.folderContext || exists.folderContext
+    }
+  }
+  notifyBackgroundSummaryListeners()
+  void processBackgroundQueues()
+}
+
+export async function wakeBackgroundProjectQueue(
+  projectId: string,
+  projectPath: string,
+): Promise<void> {
+  await syncAndKickBackgroundProject(projectId, projectPath)
+}
+
 const activeRuns = new Map<string, ActiveIngestRun>()
 let commitCoordinator = new IngestCommitCoordinator()
 let workerLimit = 1
@@ -402,6 +588,9 @@ export async function enqueueInactiveProjectBatch(
     console.warn("[Ingest Queue] Failed to persist inactive-project tasks:", err)
   })
   await operation
+  if (written && backgroundMultiProjectEnabled && currentProjectId !== projectId) {
+    void syncAndKickBackgroundProject(projectId, pp)
+  }
   return written ? ids : []
 }
 
@@ -449,6 +638,29 @@ export async function discardInactiveProjectTasksForSources(
     console.warn("[Ingest Queue] Failed to discard inactive-project tasks:", err)
   })
   await operation
+  const bgBucket = backgroundQueues.get(projectId)
+  if (bgBucket) {
+    const matchTarget = (queuedPath: string): boolean => {
+      const normalizedQueued = normalizePath(queuedPath)
+      return normalizedSources.some(
+        (sourcePath) =>
+          sourcePath === normalizedQueued ||
+          normalizedQueued.endsWith(`/${sourcePath}`),
+      )
+    }
+    const doomed = bgBucket.tasks.filter((t) => matchTarget(t.sourcePath))
+    if (doomed.length > 0) {
+      const doomedIds = new Set(doomed.map((t) => t.id))
+      for (const task of doomed) {
+        bgBucket.activeRuns.get(task.id)?.controller.abort()
+      }
+      bgBucket.tasks = bgBucket.tasks.filter((t) => !doomedIds.has(t.id))
+      if (bgBucket.tasks.length === 0 && bgBucket.activeRuns.size === 0) {
+        backgroundQueues.delete(projectId)
+      }
+      notifyBackgroundSummaryListeners()
+    }
+  }
   return removed
 }
 
@@ -870,9 +1082,20 @@ export function clearQueueState(): void {
   activeQueueWriteEpoch += 1
   activeQueueWriteRunning = false
   for (const request of pendingActiveQueueWrites.splice(0)) request.resolve()
+  for (const bucket of backgroundQueues.values()) {
+    for (const run of bucket.activeRuns.values()) {
+      run.controller.abort()
+      run.releaseCommitTurn()
+    }
+  }
+  backgroundQueues.clear()
+  backgroundMultiProjectEnabled = false
+  backgroundScheduling = false
+  backgroundRoundRobinIndex = 0
   commitCoordinator = new IngestCommitCoordinator()
   workerLimit = 1
   notifyQueueListeners()
+  notifyBackgroundSummaryListeners()
 }
 
 /**
@@ -891,8 +1114,49 @@ export async function pauseQueue(): Promise<void> {
     return
   }
 
+  const pausedProjectId = currentProjectId
   const pausedProjectPath = currentProjectPath
   queueEpoch += 1
+
+  // When multi-project background ingest is active and this project still has
+  // pending/in-flight work (and isn't user-paused), seamlessly hand its live
+  // queue & active runs over to the background pool instead of aborting work.
+  const hasLiveWork = queue.some(
+    (task) => task.status === "pending" || task.status === "processing",
+  )
+  if (backgroundMultiProjectEnabled && !paused && hasLiveWork) {
+    if (sweepAbortController) {
+      sweepAbortController.abort()
+      sweepAbortController = null
+    }
+    scheduling = false
+
+    const bucket: BackgroundProjectBucket = {
+      projectId: pausedProjectId,
+      projectPath: pausedProjectPath,
+      tasks: queue,
+      activeRuns: new Map(activeRuns),
+      commitCoordinator,
+      writeChain: Promise.resolve(),
+      paused: false,
+      completedSinceIdle,
+    }
+    backgroundQueues.set(pausedProjectId, bucket)
+
+    queue = []
+    activeRuns.clear()
+    commitCoordinator = new IngestCommitCoordinator()
+    cancelledInFlightTaskIds.clear()
+    blockedOnLlmConfig = false
+    currentProjectId = ""
+    currentProjectPath = ""
+    processedSinceDrain = false
+    resetQueueAccounting()
+    notifyQueueListeners()
+    notifyBackgroundSummaryListeners()
+    void processBackgroundQueues()
+    return
+  }
 
   const runs = [...activeRuns.values()]
   for (const run of runs) {
@@ -974,6 +1238,26 @@ export async function restoreQueue(
   currentProjectPath = pp
 
   await inactiveQueueWrite
+
+  // If this project is already running seamlessly in the background pool,
+  // promote its live tasks & active runs right back to the foreground!
+  const promoted = backgroundQueues.get(projectId)
+  if (promoted) {
+    backgroundQueues.delete(projectId)
+    queue = promoted.tasks
+    for (const [taskId, run] of promoted.activeRuns) {
+      run.epoch = queueEpoch
+      activeRuns.set(taskId, run)
+    }
+    commitCoordinator = promoted.commitCoordinator
+    completedSinceIdle = promoted.completedSinceIdle
+    notifyQueueListeners()
+    notifyBackgroundSummaryListeners()
+    if (queue.some((t) => t.status === "pending") && hasUsableLlm(getTaskLlmConfig("ingest"))) {
+      processNext(projectId)
+    }
+    return
+  }
 
   const saved = await loadQueue(pp, projectId)
 
@@ -1100,8 +1384,20 @@ async function runTask(
       trackWrittenFile,
       { runCommit },
     )
-    if (currentProjectId !== projectId || run.epoch !== queueEpoch) return
+    const isForeground = currentProjectId === projectId && run.epoch === queueEpoch
+    const bgBucket = !isForeground ? backgroundQueues.get(projectId) : undefined
+    const isActiveInBg = Boolean(bgBucket && bgBucket.activeRuns.get(task.id) === run)
+    if (!isForeground && !isActiveInBg) return
     run.writtenFiles = writtenFiles
+
+    if (isActiveInBg && bgBucket) {
+      if (writtenFiles.length === 0) throw new Error("Ingest produced no output files")
+      bgBucket.tasks = bgBucket.tasks.filter((candidate) => candidate.id !== task.id)
+      bgBucket.completedSinceIdle += 1
+      await saveBackgroundBucket(bgBucket)
+      console.log(`[Ingest Queue:BG] Done (${projectId}): ${task.sourcePath}`)
+      return
+    }
 
     const currentTask = queue.find((candidate) => candidate.id === task.id)
     if (cancelledInFlightTaskIds.delete(task.id) || currentTask?.status === "cancelled") {
@@ -1120,7 +1416,31 @@ async function runTask(
     await saveQueue(projectPath)
     console.log(`[Ingest Queue] Done: ${task.sourcePath}`)
   } catch (err) {
-    if (currentProjectId !== projectId || run.epoch !== queueEpoch) return
+    const isForeground = currentProjectId === projectId && run.epoch === queueEpoch
+    const bgBucket = !isForeground ? backgroundQueues.get(projectId) : undefined
+    const isActiveInBg = Boolean(bgBucket && bgBucket.activeRuns.get(task.id) === run)
+    if (!isForeground && !isActiveInBg) return
+
+    if (isActiveInBg && bgBucket) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (run.controller.signal.aborted) {
+        await saveBackgroundBucket(bgBucket)
+        return
+      }
+      if (isUsageLimitError(message)) {
+        task.status = "pending"
+        task.error = `Paused after provider usage limit: ${message}`
+        bgBucket.paused = true
+        await saveBackgroundBucket(bgBucket)
+        return
+      }
+      task.retryCount++
+      task.error = message
+      task.status = task.retryCount >= MAX_RETRIES ? "failed" : "pending"
+      await saveBackgroundBucket(bgBucket)
+      return
+    }
+
     const currentTask = queue.find((candidate) => candidate.id === task.id)
     if (cancelledInFlightTaskIds.delete(task.id) || currentTask?.status === "cancelled") {
       await saveQueue(projectPath)
@@ -1176,7 +1496,88 @@ async function runTask(
   } finally {
     run.releaseCommitTurn()
     if (activeRuns.get(task.id) === run) activeRuns.delete(task.id)
+    const bgBucket = backgroundQueues.get(projectId)
+    if (bgBucket && bgBucket.activeRuns.get(task.id) === run) {
+      bgBucket.activeRuns.delete(task.id)
+      if (bgBucket.tasks.length === 0 && bgBucket.activeRuns.size === 0) {
+        backgroundQueues.delete(projectId)
+      }
+      notifyBackgroundSummaryListeners()
+      if (backgroundMultiProjectEnabled) {
+        void processBackgroundQueues()
+      }
+    }
     if (currentProjectId === projectId && run.epoch === queueEpoch && !paused) processNext(projectId)
+  }
+}
+
+async function startBackgroundTask(
+  bucket: BackgroundProjectBucket,
+  task: IngestTask,
+): Promise<boolean> {
+  if (!backgroundMultiProjectEnabled || currentProjectId === bucket.projectId || bucket.paused) {
+    return false
+  }
+  const llmConfig = getTaskLlmConfig("ingest")
+  if (!hasUsableLlm(llmConfig)) {
+    return false
+  }
+  task.error = null
+  const reservation = bucket.commitCoordinator.reserve()
+  const run: ActiveIngestRun = {
+    taskId: task.id,
+    epoch: -1,
+    controller: new AbortController(),
+    writtenFiles: [],
+    releaseCommitTurn: reservation.release,
+    commitActive: false,
+    completion: Promise.resolve(),
+  }
+  task.status = "processing"
+  bucket.activeRuns.set(task.id, run)
+  await saveBackgroundBucket(bucket)
+  if (!backgroundMultiProjectEnabled || currentProjectId === bucket.projectId) {
+    return false
+  }
+  console.log(`[Ingest Queue:BG] Processing (${bucket.projectId}): ${task.sourcePath}`)
+  const orderedCommit: typeof reservation.runCommit = (operation) =>
+    reservation.runCommit(async () => {
+      run.commitActive = true
+      try {
+        return await operation()
+      } finally {
+        run.commitActive = false
+      }
+    })
+  run.completion = runTask(bucket.projectId, bucket.projectPath, task, run, orderedCommit)
+  return true
+}
+
+async function processBackgroundQueues(): Promise<void> {
+  if (backgroundScheduling || !backgroundMultiProjectEnabled) return
+  if (!hasUsableLlm(getTaskLlmConfig("ingest"))) return
+  backgroundScheduling = true
+  try {
+    const bgMaxWorkers = Math.max(1, workerLimit)
+    while (backgroundMultiProjectEnabled && totalBackgroundActiveRuns() < bgMaxWorkers) {
+      const candidates = [...backgroundQueues.values()].filter(
+        (b) =>
+          b.projectId !== currentProjectId &&
+          !b.paused &&
+          b.tasks.some((t) => t.status === "pending" && !b.activeRuns.has(t.id)),
+      )
+      if (candidates.length === 0) break
+      const idx = backgroundRoundRobinIndex % candidates.length
+      backgroundRoundRobinIndex = (idx + 1) % candidates.length
+      const bucket = candidates[idx]
+      const next = bucket.tasks.find(
+        (t) => t.status === "pending" && !bucket.activeRuns.has(t.id),
+      )
+      if (!next) break
+      if (!(await startBackgroundTask(bucket, next))) break
+    }
+  } finally {
+    backgroundScheduling = false
   }
 }
 

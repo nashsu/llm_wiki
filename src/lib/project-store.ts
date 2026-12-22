@@ -197,14 +197,21 @@ const LOCAL_MINERU_BACKENDS = new Set([
   "pipeline",
   "vlm-engine",
   "hybrid-engine",
+  "hybrid-auto-engine",
+  "vlm-auto-engine",
+  "vlm-vllm-async-engine",
+  "vlm-mlx-engine",
   "vlm-http-client",
   "hybrid-http-client",
 ])
 
 function normalizeMineruConfig(config: MineruConfig): MineruConfig {
-  return {
+  const normalized: MineruConfig = {
     enabled: config.enabled === true,
-    backend: config.backend === "local" ? "local" : "cloud",
+    backend:
+      config.backend === "local" || config.backend === "cli"
+        ? config.backend
+        : "cloud",
     localEndpoint:
       typeof config.localEndpoint === "string" && config.localEndpoint.trim()
         ? config.localEndpoint.trim()
@@ -213,7 +220,10 @@ function normalizeMineruConfig(config: MineruConfig): MineruConfig {
     localBackend: LOCAL_MINERU_BACKENDS.has(config.localBackend ?? "")
       ? config.localBackend
       : "hybrid-engine",
-    localEffort: config.localEffort === "high" ? "high" : "medium",
+    localEffort:
+      config.localEffort === "high" || config.localEffort === "low"
+        ? config.localEffort
+        : "medium",
     localParseMethod:
       config.localParseMethod === "txt" || config.localParseMethod === "ocr"
         ? config.localParseMethod
@@ -230,6 +240,44 @@ function normalizeMineruConfig(config: MineruConfig): MineruConfig {
     token: typeof config.token === "string" ? config.token : "",
     modelVersion: config.modelVersion === "pipeline" ? "pipeline" : "vlm",
   }
+  if (typeof config.cloudEndpoint === "string" && config.cloudEndpoint.trim()) {
+    normalized.cloudEndpoint = config.cloudEndpoint.trim()
+  }
+  if (typeof config.customModelVersion === "string" && config.customModelVersion.trim()) {
+    normalized.customModelVersion = config.customModelVersion.trim()
+  }
+  if (typeof config.customLocalBackend === "string" && config.customLocalBackend.trim()) {
+    normalized.customLocalBackend = config.customLocalBackend.trim()
+  }
+  if (
+    config.localTier === "auto" ||
+    config.localTier === "flash" ||
+    config.localTier === "basic" ||
+    config.localTier === "standard" ||
+    config.localTier === "advanced"
+  ) {
+    normalized.localTier = config.localTier
+  }
+  if (typeof config.cliCommand === "string" && config.cliCommand.trim()) {
+    normalized.cliCommand = config.cliCommand.trim()
+  }
+  if (
+    config.extraParams &&
+    typeof config.extraParams === "object" &&
+    !Array.isArray(config.extraParams) &&
+    Object.keys(config.extraParams).length > 0
+  ) {
+    normalized.extraParams = config.extraParams
+  }
+  if (
+    config.customHeaders &&
+    typeof config.customHeaders === "object" &&
+    !Array.isArray(config.customHeaders) &&
+    Object.keys(config.customHeaders).length > 0
+  ) {
+    normalized.customHeaders = config.customHeaders
+  }
+  return normalized
 }
 
 function normalizeZoomLevel(level: unknown): number {

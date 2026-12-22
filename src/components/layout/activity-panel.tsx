@@ -27,7 +27,9 @@ import {
   movePendingTask,
   pauseProcessing,
   resumeProcessing,
+  subscribeBackgroundIngestSummary,
   subscribeIngestQueue,
+  type BackgroundQueueSummary,
   type IngestTask,
 } from "@/lib/ingest-queue"
 import {
@@ -93,6 +95,12 @@ export function ActivityPanel() {
   const fileSyncError = useFileSyncStore((s) => s.lastError)
   const [expanded, setExpanded] = useState(false)
   const [queueTasks, setQueueTasks] = useState<IngestTask[]>(() => [...getQueue()])
+  const [bgSummary, setBgSummary] = useState<BackgroundQueueSummary>({
+    activeProjects: 0,
+    pending: 0,
+    processing: 0,
+    failed: 0,
+  })
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set())
   const prevRunningRef = useRef(0)
 
@@ -103,6 +111,10 @@ export function ActivityPanel() {
   // the entire queue every second while large imports are idle.
   useEffect(() => {
     return subscribeIngestQueue((tasks) => setQueueTasks([...tasks]))
+  }, [])
+
+  useEffect(() => {
+    return subscribeBackgroundIngestSummary(setBgSummary)
   }, [])
 
   useEffect(() => {
@@ -261,7 +273,8 @@ export function ActivityPanel() {
     prevRunningRef.current = runningCount
   }, [runningCount, hasQueue, hasFileSync, expanded])
 
-  if (!hasItems && !hasQueue && !hasFileSync) return null
+  const hasBgActivity = bgSummary.processing > 0 || bgSummary.pending > 0 || bgSummary.failed > 0
+  if (!hasItems && !hasQueue && !hasFileSync && !hasBgActivity) return null
 
   const latestItem = items[0]
 
@@ -284,11 +297,13 @@ export function ActivityPanel() {
     statusText = `File sync: ${fileSyncFailed} failed`
   } else if (fileSyncError) {
     statusText = "File sync failed"
+  } else if (hasBgActivity) {
+    statusText = `Background vaults (${bgSummary.activeProjects}): ${bgSummary.processing} active, ${bgSummary.pending} pending`
   } else {
     statusText = `Done: ${latestItem?.title ?? "All tasks complete"}`
   }
 
-  const isActive = runningCount > 0 || queueSummary.processing > 0 || queueSummary.pending > 0 || fileSyncProcessing > 0 || fileSyncPending > 0
+  const isActive = runningCount > 0 || queueSummary.processing > 0 || queueSummary.pending > 0 || fileSyncProcessing > 0 || fileSyncPending > 0 || bgSummary.processing > 0 || bgSummary.pending > 0
   const orderedQueueTasks = [
     ...queueTasks.filter((task) => task.status === "processing"),
     ...queueTasks.filter((task) => task.status === "pending"),
@@ -320,6 +335,14 @@ export function ActivityPanel() {
 
       {expanded && (
         <div className="max-h-64 overflow-y-auto border-t">
+          {hasBgActivity && (
+            <div className="flex items-center justify-between border-b border-border/50 bg-accent/20 px-3 py-1.5 text-[10px] text-muted-foreground">
+              <span>
+                Background vaults ({bgSummary.activeProjects}): {bgSummary.processing} processing · {bgSummary.pending} pending
+                {bgSummary.failed > 0 ? ` · ${bgSummary.failed} failed` : ""}
+              </span>
+            </div>
+          )}
           {hasFileSync && (
             <div className="border-b border-border/50 px-3 py-1.5">
               <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">

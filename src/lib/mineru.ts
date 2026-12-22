@@ -1,9 +1,14 @@
 import JSZip from "jszip"
+import { invoke } from "@tauri-apps/api/core"
 import type { MineruConfig } from "@/stores/wiki-store"
 import { createDirectory, getFileSize, readFileAsBase64, writeFileBase64 } from "@/commands/fs"
 import { getHttpFetch } from "@/lib/tauri-fetch"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import type { SavedImage } from "@/lib/extract-source-images"
+
+function isTauriMineruRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+}
 
 const API_BASE = "https://mineru.net/api/v4"
 export const DEFAULT_LOCAL_MINERU_ENDPOINT = "http://127.0.0.1:8000"
@@ -1060,6 +1065,40 @@ export async function parseWithMineruResult(
 ): Promise<MineruExtractedMarkdown> {
   throwIfAborted(signal)
 
+  // Native Rust zero-copy MinerU engine in desktop runtime (supports cloud,
+  // local V1 / async /tasks / sync /file_parse, and local CLI without WebView
+  // Base64 or JSZip memory amplification).
+  if (isTauriMineruRuntime()) {
+    onProgress?.(
+      config.backend === "cli"
+        ? "Running local MinerU CLI..."
+        : config.backend === "local"
+          ? "Parsing with local MinerU (Rust native)..."
+          : "Parsing with MinerU Cloud (Rust native)...",
+    )
+    const rustResult = await invoke<MineruExtractedMarkdown>("mineru_parse_document", {
+      config,
+      sourcePath: normalizePath(sourcePath),
+      sourceUrl: sourceUrl ?? null,
+      assetOptions: assetOptions
+        ? {
+            projectPath: normalizePath(assetOptions.projectPath),
+            sourceSummarySlug: assetOptions.sourceSummarySlug,
+          }
+        : null,
+    })
+    throwIfAborted(signal)
+    onProgress?.("Done")
+    return {
+      markdown: convertHtmlTablesToMarkdown(rustResult.markdown),
+      savedImages: rustResult.savedImages ?? [],
+    }
+  }
+
+  if (config.backend === "cli") {
+    throw new Error("Local MinerU CLI backend requires the desktop runtime")
+  }
+
   if (config.backend === "local") {
     const fileName = getFileName(sourcePath) || "document.pdf"
     const result = await parseWithLocalMineru(
@@ -1123,10 +1162,62 @@ export async function parseWithMineruResult(
  * Cloud backend: submits a minimal task to validate the token.
  * Local backend: checks the local service health endpoint with its optional token.
  */
+export async function testMineruConnectionWithDetail(
+  token: string,
+  config?: Partial<
+    Pick<
+      MineruConfig,
+      | "backend"
+      | "cloudEndpoint"
+      | "modelVersion"
+      | "customModelVersion"
+      | "localEndpoint"
+      | "localToken"
+      | "localTier"
+      | "cliCommand"
+      | "customHeaders"
+    >
+  >,
+): Promise<string | undefined> {
+  if (isTauriMineruRuntime()) {
+    return invoke<string>("mineru_test_connection", {
+      config: {
+        ...config,
+        token,
+      },
+    })
+  }
+  await testMineruConnection(token, config)
+  return undefined
+}
+
 export async function testMineruConnection(
   token: string,
-  config?: Pick<MineruConfig, "backend" | "localEndpoint" | "localToken">,
+  config?: Partial<
+    Pick<
+      MineruConfig,
+      | "backend"
+      | "cloudEndpoint"
+      | "modelVersion"
+      | "customModelVersion"
+      | "localEndpoint"
+      | "localToken"
+      | "localTier"
+      | "cliCommand"
+      | "customHeaders"
+    >
+  >,
 ): Promise<void> {
+  if (isTauriMineruRuntime()) {
+    await invoke<string>("mineru_test_connection", {
+      config: {
+        ...config,
+        token,
+      },
+    })
+    return
+  }
+
   const httpFetch = await getHttpFetch()
 
   if (config?.backend === "local") {

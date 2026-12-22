@@ -114,7 +114,7 @@ pub fn start_api_server(app: AppHandle) {
                 continue;
             };
             let app = app.clone();
-            thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let _slot = slot;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     process_request(app, request);
@@ -281,9 +281,9 @@ fn process_request(app: AppHandle, mut request: tiny_http::Request) {
     respond_json(request, response.status, response.body, origin.as_deref());
 }
 
-struct ApiResponse {
-    status: u16,
-    body: Value,
+pub(crate) struct ApiResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Value,
 }
 
 fn ok(body: Value) -> ApiResponse {
@@ -320,6 +320,8 @@ fn handle_request(
             "tokenSource": api_token_source(app),
             "enabled": api_enabled(app),
             "mcpEnabled": api_mcp_enabled(app),
+            "mcpStreamableHttp": true,
+            "mcpEndpoint": "/mcp",
             "allowUnauthenticated": api_allow_unauthenticated(app),
             "allowLanAccess": api_allow_lan_access(app),
             "agent": {
@@ -328,6 +330,24 @@ fn handle_request(
                 "streamProtocol": "sse",
             },
         }));
+    }
+    if path == "/mcp" || path == format!("{API_PREFIX}/mcp") {
+        if method == &Method::Get {
+            return crate::mcp_http::handle_mcp_info(app);
+        }
+        if method != &Method::Post {
+            return err(405, "Method not allowed");
+        }
+        if !api_enabled(app) {
+            return err(503, "API server is disabled in Settings → API Server");
+        }
+        if !api_mcp_enabled(app) {
+            return err(503, "MCP server is disabled in Settings → API Server");
+        }
+        if !is_authorized(app, query, headers) {
+            return err(401, "Unauthorized");
+        }
+        return crate::mcp_http::handle_mcp_rpc(app, body, query, headers);
     }
     if !path.starts_with(API_PREFIX) {
         return err(404, "Not found");
@@ -1887,7 +1907,7 @@ impl Drop for PageEmbedSlot {
 
 fn try_acquire_page_embed_slot() -> Option<PageEmbedSlot> {
     IN_FLIGHT_PAGE_EMBEDS
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             (current < MAX_IN_FLIGHT_PAGE_EMBEDS).then_some(current + 1)
         })
         .ok()
@@ -1979,6 +1999,117 @@ fn handle_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
         })),
         Err(e) => err(500, e),
     }
+}
+
+pub(crate) fn is_api_enabled(app: &AppHandle) -> bool {
+    api_enabled(app)
+}
+
+pub(crate) fn is_mcp_enabled(app: &AppHandle) -> bool {
+    api_mcp_enabled(app)
+}
+
+pub(crate) fn mcp_list_projects(app: &AppHandle) -> ApiResponse {
+    handle_projects(app)
+}
+
+pub(crate) fn mcp_list_files(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    handle_files(app, project_id, query)
+}
+
+pub(crate) fn mcp_read_file(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    handle_file_content(app, project_id, query)
+}
+
+pub(crate) fn mcp_search_project(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    handle_search(app, project_id, body)
+}
+
+pub(crate) fn mcp_search_all_projects(
+    app: &AppHandle,
+    query: &str,
+    top_k: usize,
+    include_content: bool,
+) -> ApiResponse {
+    if query.trim().is_empty() {
+        return err(400, "query is required");
+    }
+    let projects = load_projects(app);
+    if projects.is_empty() {
+        return ok(json!({
+            "ok": true,
+            "query": query,
+            "projectCount": 0,
+            "results": [],
+        }));
+    }
+    let query_embedding =
+        match tauri::async_runtime::block_on(commands::search::resolve_query_embedding(
+            query,
+            None,
+            load_embedding_config(app),
+        )) {
+            Ok(embedding) => embedding,
+            Err(_) => None,
+        };
+    let mut combined: Vec<(f64, Value)> = Vec::new();
+    let per_project_k = top_k.clamp(1, MAX_SEARCH_RESULTS);
+    for project in &projects {
+        if let Ok(search) = tauri::async_runtime::block_on(commands::search::search_project_inner(
+            project.path.clone(),
+            query.to_string(),
+            per_project_k,
+            include_content,
+            query_embedding.clone(),
+        )) {
+            for hit in search.results {
+                let score = hit.score;
+                let mut item = serde_json::to_value(&hit).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("projectId".to_string(), json!(project.id));
+                    obj.insert("projectName".to_string(), json!(project.name));
+                    obj.insert("projectPath".to_string(), json!(project.path));
+                }
+                combined.push((score, item));
+            }
+        }
+    }
+    combined.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    combined.truncate(top_k.clamp(1, MAX_SEARCH_RESULTS));
+    let results: Vec<Value> = combined.into_iter().map(|(_, v)| v).collect();
+    ok(json!({
+        "ok": true,
+        "query": query,
+        "projectCount": projects.len(),
+        "results": results,
+    }))
+}
+
+pub(crate) fn mcp_graph(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    handle_graph(app, project_id, query)
+}
+
+pub(crate) fn mcp_reviews(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    handle_reviews(app, project_id, query)
+}
+
+pub(crate) fn mcp_rescan(app: &AppHandle, project_id: &str) -> ApiResponse {
+    handle_rescan(app, project_id)
+}
+
+pub(crate) fn mcp_embed_page(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    handle_embed_page(app, project_id, body)
+}
+
+pub(crate) fn mcp_write_page(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    handle_write_page(app, project_id, body)
+}
+
+pub(crate) fn mcp_chat(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    handle_chat(app, project_id, body)
 }
 
 struct PreparedChat {

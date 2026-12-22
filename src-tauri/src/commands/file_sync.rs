@@ -36,18 +36,43 @@ const DEFAULT_SOURCE_WATCH_CONFIG_JSON: &str =
 
 static QUEUE_LOCKS: OnceLock<Mutex<BTreeMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 static APP_WRITE_IGNORES: OnceLock<Mutex<BTreeMap<String, i64>>> = OnceLock::new();
-static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PROJECT_WATCHER_GENERATIONS: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
+static NEXT_WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub struct FileSyncState {
     inner: Mutex<FileSyncInner>,
 }
 
+struct ProjectWatcherEntry {
+    _watcher: RecommendedWatcher,
+    _project_path: PathBuf,
+    generation: u64,
+}
+
 #[derive(Default)]
 struct FileSyncInner {
-    watcher: Option<RecommendedWatcher>,
-    project_id: Option<String>,
-    project_path: Option<PathBuf>,
+    watchers: BTreeMap<String, ProjectWatcherEntry>,
+}
+
+fn next_project_watcher_generation(project_id: &str) -> u64 {
+    let gen = NEXT_WATCHER_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let map = PROJECT_WATCHER_GENERATIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(project_id.to_string(), gen);
+    gen
+}
+
+fn invalidate_project_watcher_generation(project_id: &str) {
+    let map = PROJECT_WATCHER_GENERATIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(project_id);
+}
+
+fn invalidate_all_watcher_generations() {
+    let map = PROJECT_WATCHER_GENERATIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,11 +224,16 @@ pub fn start_project_file_watcher(
     project_id: String,
     project_path: String,
     source_watch_config: Option<SourceWatchConfig>,
+    keep_existing: Option<bool>,
 ) -> Result<FileChangeRescanResult, String> {
     run_guarded("start_project_file_watcher", || {
         let root = PathBuf::from(project_path);
         let source_watch_config = normalize_source_watch_config(source_watch_config);
-        let watcher_generation = WATCHER_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let keep_other_watchers = keep_existing.unwrap_or(false);
+        if !keep_other_watchers {
+            invalidate_all_watcher_generations();
+        }
+        let watcher_generation = next_project_watcher_generation(&project_id);
         ensure_sync_dir(&root)?;
         with_queue_lock(&root, || reset_processing_tasks(&root, &project_id))?;
         enqueue_startup_rescan_changes(&root, &project_id, &source_watch_config)?;
@@ -309,9 +339,17 @@ pub fn start_project_file_watcher(
 
         {
             let mut inner = state.inner.lock().map_err(|_| "file sync state poisoned")?;
-            inner.watcher = Some(watcher);
-            inner.project_id = Some(project_id.clone());
-            inner.project_path = Some(root.clone());
+            if !keep_other_watchers {
+                inner.watchers.clear();
+            }
+            inner.watchers.insert(
+                project_id.clone(),
+                ProjectWatcherEntry {
+                    _watcher: watcher,
+                    _project_path: root.clone(),
+                    generation: watcher_generation,
+                },
+            );
         }
 
         let queue = with_queue_lock(&root, || read_queue(&root))?;
@@ -324,13 +362,21 @@ pub fn start_project_file_watcher(
 }
 
 #[tauri::command]
-pub fn stop_project_file_watcher(state: State<FileSyncState>) -> Result<(), String> {
+pub fn stop_project_file_watcher(
+    state: State<FileSyncState>,
+    project_id: Option<String>,
+) -> Result<(), String> {
     run_guarded("stop_project_file_watcher", || {
-        WATCHER_GENERATION.fetch_add(1, Ordering::SeqCst);
         let mut inner = state.inner.lock().map_err(|_| "file sync state poisoned")?;
-        inner.watcher = None;
-        inner.project_id = None;
-        inner.project_path = None;
+        if let Some(pid) = project_id {
+            if let Some(entry) = inner.watchers.remove(&pid) {
+                let _ = entry.generation;
+            }
+            invalidate_project_watcher_generation(&pid);
+        } else {
+            invalidate_all_watcher_generations();
+            inner.watchers.clear();
+        }
         Ok(())
     })
 }
@@ -466,7 +512,7 @@ fn handle_changed_paths(
     watcher_generation: u64,
     paths: Vec<PathBuf>,
 ) -> Result<(), String> {
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     let rules = SourceWatchRules::new(source_watch_config);
@@ -503,16 +549,16 @@ fn handle_changed_paths(
     if rels.is_empty() {
         return Ok(());
     }
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     enqueue_paths(root, project_id, rels)?;
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     process_queue(app, root, project_id)?;
     let queue = with_queue_lock(root, || read_queue(root))?;
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     emit_queue(app, project_id, &queue);
@@ -559,7 +605,7 @@ fn rescan_watch_roots(
     source_watch_config: &SourceWatchConfig,
     watcher_generation: u64,
 ) -> Result<(), String> {
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     // Linux retains the broader reconciliation because recursive inotify
@@ -571,20 +617,22 @@ fn rescan_watch_roots(
         &["raw/sources"][..]
     };
     enqueue_rescan_changes_for_prefixes(root, project_id, prefixes, source_watch_config)?;
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     process_queue(app, root, project_id)?;
     let queue = with_queue_lock(root, || read_queue(root))?;
-    if !is_active_watcher_generation(watcher_generation) {
+    if !is_active_watcher_generation(project_id, watcher_generation) {
         return Ok(());
     }
     emit_queue(app, project_id, &queue);
     Ok(())
 }
 
-fn is_active_watcher_generation(generation: u64) -> bool {
-    WATCHER_GENERATION.load(Ordering::SeqCst) == generation
+fn is_active_watcher_generation(project_id: &str, generation: u64) -> bool {
+    let map = PROJECT_WATCHER_GENERATIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(project_id).copied() == Some(generation)
 }
 
 fn collect_known_paths(

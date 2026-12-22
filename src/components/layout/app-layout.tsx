@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { useWikiStore } from "@/stores/wiki-store"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { IconSidebar } from "./icon-sidebar"
 import { UpdateBanner } from "./update-banner"
 import { SidebarPanel } from "./sidebar-panel"
 import { ContentArea } from "./content-area"
-import { ResearchPanel } from "./research-panel"
 import { ActivityPanel } from "./activity-panel"
 import { useResearchStore } from "@/stores/research-store"
 import { ErrorBoundary } from "@/components/error-boundary"
 import { getAppLayoutVisibility } from "./app-layout-visibility"
 import { PanelLeftOpen } from "lucide-react"
 import { useTranslation } from "react-i18next"
+
+const ResearchPanel = lazy(() =>
+  import("./research-panel").then((m) => ({ default: m.ResearchPanel }))
+)
 
 const LEFT_PANEL_COLLAPSED_KEY = "llm-wiki:left-panel-collapsed"
 
@@ -161,7 +164,9 @@ export function AppLayout({ onSwitchProject }: AppLayoutProps) {
                 style={{ width: rightWidth }}
               >
                 <ErrorBoundary>
-                  <ResearchPanel />
+                  <Suspense fallback={null}>
+                    <ResearchPanel />
+                  </Suspense>
                 </ErrorBoundary>
               </div>
             </>

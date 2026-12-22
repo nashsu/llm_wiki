@@ -1594,3 +1594,82 @@ describe("cleanupWrittenFiles — page cascade", () => {
     )
   })
 })
+
+import {
+  getBackgroundQueueSummary,
+  setBackgroundMultiProjectIngestEnabled,
+  stopAllBackgroundQueues,
+} from "./ingest-queue"
+
+describe("ingest-queue — multi-project background concurrent ingest", () => {
+  it("processes inactive project updates immediately in the background without switching projects", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    const diskQueues = new Map<string, string>()
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      diskQueues.set(path, content)
+    })
+    mockReadFile.mockImplementation(async (path: string) => {
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+    mockAutoIngest.mockResolvedValue(["wiki/sources/bg-spec.md"])
+
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/bg-spec.pdf`, folderContext: "" },
+    ])
+
+    await waitFor(() =>
+      mockAutoIngest.mock.calls.some(([pp]) => pp === TEST_PATH_B),
+    )
+    expect(mockAutoIngest).toHaveBeenCalledWith(
+      TEST_PATH_B,
+      `${TEST_PATH_B}/raw/sources/bg-spec.pdf`,
+      expect.any(Object),
+      expect.any(AbortSignal),
+      "",
+      expect.any(Function),
+      expect.objectContaining({ runCommit: expect.any(Function) }),
+    )
+    await waitFor(() => getBackgroundQueueSummary().processing === 0 && getBackgroundQueueSummary().pending === 0)
+    await stopAllBackgroundQueues()
+  })
+
+  it("hands off in-flight foreground tasks to background on project switch and promotes them back seamlessly", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    let resolveIngestA: (files: string[]) => void = () => {}
+    let aborted = false
+    mockAutoIngest.mockImplementation(
+      (_pp: string, _sp: string, _cfg: unknown, signal?: AbortSignal) =>
+        new Promise<string[]>((resolve) => {
+          signal?.addEventListener("abort", () => {
+            aborted = true
+          })
+          resolveIngestA = resolve
+        }),
+    )
+
+    await enqueueIngest(TEST_ID, "raw/sources/in-flight.pdf")
+    await waitFor(() => mockAutoIngest.mock.calls.length === 1)
+
+    // Switch away to project B — A's running task must NOT be aborted
+    await pauseQueue()
+    expect(aborted).toBe(false)
+    expect(getBackgroundQueueSummary().processing).toBe(1)
+
+    await restoreQueue(TEST_ID_B, TEST_PATH_B)
+    expect(getQueue()).toHaveLength(0)
+    expect(getBackgroundQueueSummary().processing).toBe(1)
+
+    // Switch back to A — live running task promotes right back to foreground
+    await pauseQueue()
+    await restoreQueue(TEST_ID, TEST_PATH)
+    expect(getQueue()).toHaveLength(1)
+    expect(getQueue()[0].status).toBe("processing")
+    expect(getBackgroundQueueSummary().processing).toBe(0)
+
+    resolveIngestA(["wiki/sources/in-flight.md"])
+    await waitFor(() => getQueue().length === 0)
+    await stopAllBackgroundQueues()
+  })
+})

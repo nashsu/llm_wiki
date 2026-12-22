@@ -42,7 +42,13 @@ let allProjectsTimer: ReturnType<typeof setInterval> | null = null
 let allProjectsRunId = 0
 let allProjectsScanning = false
 let allProjectsActiveProject: WikiProject | null = null
+let allProjectsUnlistenChanged: UnlistenFn | null = null
+const backgroundWatchedProjects = new Map<string, { project: WikiProject; config: SourceWatchConfig }>()
 const ALL_PROJECTS_SCAN_INTERVAL_MS = 60_000
+
+function isTauriFileSyncRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+}
 
 export async function startProjectFileSync(
   project: WikiProject,
@@ -66,7 +72,19 @@ export async function startProjectFileSync(
   })
 
   try {
-    const result = await startProjectFileWatcher(project.id, normalizePath(project.path), activeSourceWatchConfig)
+    const keepOtherWatchers = Boolean(allProjectsActiveProject) && isTauriFileSyncRuntime()
+    const result = keepOtherWatchers
+      ? await startProjectFileWatcher(
+          project.id,
+          normalizePath(project.path),
+          activeSourceWatchConfig,
+          true,
+        )
+      : await startProjectFileWatcher(
+          project.id,
+          normalizePath(project.path),
+          activeSourceWatchConfig,
+        )
     if (seq !== startSeq || project.id !== useWikiStore.getState().project?.id) return
     const startupChangedTasks = mergeChangeTasks([
       ...result.changedTasks,
@@ -113,7 +131,12 @@ export async function stopProjectFileSync(): Promise<void> {
   handledChangeTaskKeys.clear()
   useFileSyncStore.getState().clear()
   try {
-    await stopProjectFileWatcher()
+    const activeId = useWikiStore.getState().project?.id
+    if (allProjectsActiveProject && isTauriFileSyncRuntime() && activeId) {
+      // Keep background projects' native watchers alive across project switches.
+    } else {
+      await stopProjectFileWatcher()
+    }
   } catch {
     // App startup/project switching should not fail just because a stale
     // watcher has already been dropped by the backend.
@@ -124,6 +147,31 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
   stopAllProjectFileSync()
   allProjectsActiveProject = activeProject
   const runId = ++allProjectsRunId
+  if (isTauriFileSyncRuntime()) {
+    void import("@/lib/ingest-queue").then((mod) => {
+      mod.setBackgroundMultiProjectIngestEnabled?.(true)
+    })
+    void listen<FileSyncPayload>("file-sync://changed", (event) => {
+      const activeId = useWikiStore.getState().project?.id
+      if (!event.payload.projectId || event.payload.projectId === activeId) return
+      const watched = backgroundWatchedProjects.get(event.payload.projectId)
+      if (!watched) return
+      const freshTasks = mergeChangeTasks(event.payload.tasks).filter(
+        (task) => !handledChangeTaskKeys.has(changeTaskKey(task)),
+      )
+      if (freshTasks.length === 0) return
+      const paths = [...new Set(freshTasks.map((task) => task.path))]
+      void processFileChangeBatch(watched.project, paths, freshTasks, watched.config, false)
+    }).then((unlisten) => {
+      if (runId !== allProjectsRunId) {
+        unlisten()
+        return
+      }
+      allProjectsUnlistenChanged = unlisten
+    }).catch((err) => {
+      console.warn("[file-sync] failed to attach background changed listener:", err)
+    })
+  }
   void scanInactiveProjects(activeProject, runId)
   allProjectsTimer = setInterval(() => {
     void scanInactiveProjects(activeProject, runId)
@@ -133,6 +181,17 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
 export function stopAllProjectFileSync(): void {
   allProjectsRunId += 1
   allProjectsActiveProject = null
+  allProjectsUnlistenChanged?.()
+  allProjectsUnlistenChanged = null
+  if (isTauriFileSyncRuntime()) {
+    for (const bgProjectId of backgroundWatchedProjects.keys()) {
+      void stopProjectFileWatcher(bgProjectId).catch(() => {})
+    }
+    void import("@/lib/ingest-queue").then((mod) => {
+      mod.setBackgroundMultiProjectIngestEnabled?.(false)
+    })
+  }
+  backgroundWatchedProjects.clear()
   if (allProjectsTimer) {
     clearInterval(allProjectsTimer)
     allProjectsTimer = null
@@ -155,6 +214,15 @@ async function scanInactiveProjects(activeProject: WikiProject, runId: number): 
       try {
         const config = normalizeSourceWatchConfig(await loadSourceWatchConfig(project.id))
         if (!config.enabled) continue
+        if (isTauriFileSyncRuntime() && !backgroundWatchedProjects.has(project.id)) {
+          backgroundWatchedProjects.set(project.id, { project, config })
+          void startProjectFileWatcher(project.id, projectPath, config, true).catch((err) => {
+            console.warn(`[file-sync] failed to attach native watcher for ${project.path}:`, err)
+          })
+          void import("@/lib/ingest-queue").then((mod) => {
+            void mod.wakeBackgroundProjectQueue?.(project.id, projectPath)
+          })
+        }
         const result = await rescanProjectFiles(
           project.id,
           projectPath,

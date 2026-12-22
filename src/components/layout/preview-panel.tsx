@@ -1,12 +1,17 @@
-import { useEffect, useCallback, useRef } from "react"
+import { lazy, Suspense, useEffect, useCallback, useRef } from "react"
 import { ArrowLeft, ArrowRight, X } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { useWikiStore } from "@/stores/wiki-store"
 import { readFile, writeFile } from "@/commands/fs"
 import { getFileCategory, isBinary, isExtractedTextPreviewFile } from "@/lib/file-types"
-import { WikiEditor } from "@/components/editor/wiki-editor"
-import { FilePreview } from "@/components/editor/file-preview"
 import { getFileName } from "@/lib/path-utils"
+
+const WikiEditor = lazy(() =>
+  import("@/components/editor/wiki-editor").then((m) => ({ default: m.WikiEditor }))
+)
+const FilePreview = lazy(() =>
+  import("@/components/editor/file-preview").then((m) => ({ default: m.FilePreview }))
+)
 
 export function PreviewPanel() {
   const { t } = useTranslation()
@@ -141,18 +146,22 @@ export function PreviewPanel() {
             snippet={externalPreview.snippet || fileContent}
           />
         ) : category === "markdown" ? (
-          <WikiEditor
-            key={selectedFile}
-            content={fileContent}
-            onSave={handleSave}
-            filePath={selectedFile}
-          />
+          <Suspense fallback={null}>
+            <WikiEditor
+              key={selectedFile}
+              content={fileContent}
+              onSave={handleSave}
+              filePath={selectedFile}
+            />
+          </Suspense>
         ) : (
-          <FilePreview
-            key={selectedFile}
-            filePath={selectedFile}
-            textContent={fileContent}
-          />
+          <Suspense fallback={null}>
+            <FilePreview
+              key={selectedFile}
+              filePath={selectedFile}
+              textContent={fileContent}
+            />
+          </Suspense>
         )}
       </div>
     </div>

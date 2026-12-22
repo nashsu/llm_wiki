@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback, useMemo, useState } from "react"
+import { lazy, Suspense, useRef, useEffect, useCallback, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { convertFileSrc, invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
@@ -24,7 +24,12 @@ import { parseFrontmatter } from "@/lib/frontmatter"
 import { getFileCategory, getFileExtension, isTextReadable } from "@/lib/file-types"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { summarizeAgentFileChange } from "@/lib/agent-file-activity"
-import { ReferenceKnowledgeGraph } from "@/components/chat/reference-knowledge-graph"
+
+const ReferenceKnowledgeGraph = lazy(() =>
+  import("@/components/chat/reference-knowledge-graph").then((m) => ({
+    default: m.ReferenceKnowledgeGraph,
+  }))
+)
 
 type InternalChatSendOptions = ChatSendOptions & {
   suppressUserMessage?: boolean
@@ -1926,7 +1931,9 @@ function ContextDetailsPanel({
             </div>
             {category === "graph" && (
               <div className="px-3 pt-2">
-                <ReferenceKnowledgeGraph references={group} />
+                <Suspense fallback={null}>
+                  <ReferenceKnowledgeGraph references={group} />
+                </Suspense>
               </div>
             )}
             {group.map((item, index) => {

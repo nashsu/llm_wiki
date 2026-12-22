@@ -3,6 +3,7 @@ mod api_server;
 mod clip_server;
 mod commands;
 mod cors;
+mod mcp_http;
 mod panic_guard;
 mod proxy;
 mod server_bind;
@@ -698,6 +699,15 @@ pub fn run() {
             commands::file_sync::get_file_change_queue,
             commands::file_sync::retry_file_change_task,
             commands::file_sync::ignore_file_change_task,
+            commands::ledger::ledger_list_identities,
+            commands::ledger::ledger_check_source_file,
+            commands::ledger::ledger_check_content_hash,
+            commands::ledger::ledger_save_record,
+            commands::ledger::ledger_remove_record,
+            commands::ledger::ledger_move_record,
+            commands::mineru::mineru_parse_document,
+            commands::mineru::mineru_test_connection,
+            commands::llm_models::fetch_provider_models,
             set_proxy_env,
             set_close_behavior,
         ])

@@ -33,22 +33,21 @@ tauri-plugin-dialog = "2.7.1"
 pdfium-render = "0.9"
 tauri-plugin-store = "2.4.2"
 tauri-plugin-http = { version = "2", features = ["unsafe-headers"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 tiny_http = "0.12"
 zip = "2"
 calamine = "0.34.0"
 docx-rs = "0.4.20"
 office_oxide = "=0.1.2"
 anydoc = "0.1.6"
-lancedb = "0.27.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tantivy = "0.22"
 # tokio provided by tauri runtime for async commands
-arrow-array = "57"
-arrow-schema = "57"
 futures = "0.3"
 # Claude Code CLI subprocess transport: spawn `claude` as a child process,
 # stream stdout line-by-line back to the frontend. tokio::process gives us
 # async io and clean cancellation; `which` locates the binary on PATH.
-tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt", "time"] }
+tokio = { version = "1", features = ["net", "process", "io-util", "sync", "macros", "rt", "rt-multi-thread", "time"] }
 which = "7"
 uuid = { version = "1", features = ["v4"] }
 # Multimodal image extraction (Phase 1):

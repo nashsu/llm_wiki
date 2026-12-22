@@ -357,13 +357,29 @@ function supportsDeepSeekThinkingParam(config: LlmConfig): boolean {
 }
 
 const PROTECTED_EXTRA_BODY_FIELDS = new Set([
-  "messages", "model", "stream", "stream_options", "__proto__", "constructor", "prototype",
+  "messages", "contents", "model", "stream", "stream_options", "__proto__", "constructor", "prototype",
 ])
 
 function mergeExtraRequestBody(config: LlmConfig, body: Record<string, unknown>): void {
-  if (config.provider !== "custom" || config.apiMode === "anthropic_messages") return
-  for (const [key, value] of Object.entries(config.extraRequestBody ?? {})) {
-    if (!PROTECTED_EXTRA_BODY_FIELDS.has(key)) body[key] = value
+  if (!config.extraRequestBody) return
+  for (const [key, value] of Object.entries(config.extraRequestBody)) {
+    if (PROTECTED_EXTRA_BODY_FIELDS.has(key)) continue
+    if (
+      key === "generationConfig" &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      body.generationConfig &&
+      typeof body.generationConfig === "object" &&
+      !Array.isArray(body.generationConfig)
+    ) {
+      body.generationConfig = {
+        ...(body.generationConfig as Record<string, unknown>),
+        ...(value as Record<string, unknown>),
+      }
+      continue
+    }
+    body[key] = value
   }
 }
 
@@ -641,7 +657,10 @@ function buildAnthropicBodyWithReasoning(
 ): Record<string, unknown> {
   const body = buildAnthropicBody(messages, overrides, streaming)
   const reasoning = effectiveReasoning(config, overrides)
-  if (reasoning.mode === "auto" || reasoning.mode === "off") return body
+  if (reasoning.mode === "auto" || reasoning.mode === "off") {
+    mergeExtraRequestBody(config, body)
+    return body
+  }
 
   if (isAdaptiveAnthropicModel(config)) {
     body.thinking = { type: "adaptive" }
@@ -654,6 +673,7 @@ function buildAnthropicBodyWithReasoning(
     delete body.temperature
     delete body.top_p
     delete body.top_k
+    mergeExtraRequestBody(config, body)
     return body
   }
 
@@ -673,6 +693,7 @@ function buildAnthropicBodyWithReasoning(
   delete body.temperature
   delete body.top_p
   delete body.top_k
+  mergeExtraRequestBody(config, body)
   return body
 }
 
@@ -908,11 +929,13 @@ function buildGoogleBody(
     }
   }
 
-  return {
+  const googleBody: Record<string, unknown> = {
     contents,
     ...(systemInstruction !== undefined ? { systemInstruction } : {}),
     ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
   }
+  mergeExtraRequestBody(config, googleBody)
+  return googleBody
 }
 
 /**

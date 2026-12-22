@@ -24,7 +24,7 @@ import {
   sourceSummarySlugFromIdentity,
 } from "@/lib/source-identity"
 import { parseSources, writeSources } from "@/lib/sources-merge"
-import { checkIngestCache, saveIngestCache } from "@/lib/ingest-cache"
+import { checkIngestCache, checkSourceFileIngestLedger, saveIngestCache } from "@/lib/ingest-cache"
 import { sanitizeIngestedFileContent } from "@/lib/ingest-sanitize"
 import { mergePageContent, type MergeFn } from "@/lib/page-merge"
 import { withProjectLock } from "@/lib/project-mutex"
@@ -733,14 +733,36 @@ async function autoIngestImpl(
     filesWritten: [],
   })
 
+  // ── Fast binary ledger short-circuit (before expensive MinerU / pdfium) ──
+  const ledgerCachedFiles = await checkSourceFileIngestLedger(pp, sourceIdentity, sp)
+  if (ledgerCachedFiles !== null && !useWikiStore.getState().multimodalConfig.enabled) {
+    console.log(
+      `[ingest:ledger] binary ledger HIT for "${sourceIdentity}" (${ledgerCachedFiles.length} files) — skipping extraction & LLM`,
+    )
+    return runCommit(async () => {
+      throwIfIngestAborted(signal, activityId)
+      activity.updateItem(activityId, {
+        status: "done",
+        detail: `Skipped (unchanged) — ${ledgerCachedFiles.length} files from previous ingest`,
+        filesWritten: ledgerCachedFiles,
+      })
+      return ledgerCachedFiles
+    })
+  }
+
   // ── MinerU preprocessing for PDF files ──
   const lowerExt = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : ""
   const isPdf = lowerExt === "pdf"
   const mineruCfg = useWikiStore.getState().mineruConfig
   let mineruSucceeded = false
   let mineruSavedImages: SavedImage[] = []
-  const mineruConfigured = mineruCfg.backend === "local" || Boolean(mineruCfg.token)
-  if (isPdf && mineruCfg.enabled && mineruConfigured) {
+  const mineruConfigured =
+    mineruCfg.backend === "local" || mineruCfg.backend === "cli" || Boolean(mineruCfg.token)
+  const mineruCacheDir = sp.substring(0, sp.lastIndexOf("/"))
+  const mineruCachePath = `${mineruCacheDir}/.cache/${fileName}.txt`
+  const skipMineruForUnchangedLedger =
+    ledgerCachedFiles !== null && isPdf && (await fileExists(mineruCachePath).catch(() => false))
+  if (isPdf && mineruCfg.enabled && mineruConfigured && !skipMineruForUnchangedLedger) {
     try {
       const cacheDir = sp.substring(0, sp.lastIndexOf("/"))
       const cachePath = `${cacheDir}/.cache/${fileName}.txt`
@@ -813,7 +835,7 @@ async function autoIngestImpl(
   // re-running them costs only the extraction time and converges the
   // source-summary page on the current pipeline's contract regardless
   // of when the file was first ingested.
-  const cachedFiles = await checkIngestCache(pp, sourceIdentity, sourceContent)
+  const cachedFiles = ledgerCachedFiles ?? await checkIngestCache(pp, sourceIdentity, sourceContent, sp)
   console.log(`[ingest:diag] cache check for "${sourceIdentity}":`, cachedFiles === null ? "MISS (full pipeline)" : `HIT (${cachedFiles.length} cached files)`)
   if (cachedFiles !== null) {
     return runCommit(async () => {
@@ -1545,7 +1567,7 @@ async function autoIngestImpl(
     hardFailures.length === 0 &&
     unrecoveredTruncatedPaths.length === 0
   ) {
-    await saveIngestCache(pp, sourceIdentity, sourceContent, writtenPaths)
+    await saveIngestCache(pp, sourceIdentity, sourceContent, writtenPaths, sp)
     await clearGenerationCheckpoint(generationProgressPath)
     if (longSourceCheckpointPath) {
       await clearLongSourceCheckpoint(longSourceCheckpointPath)
