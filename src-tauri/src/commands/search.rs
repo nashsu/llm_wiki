@@ -436,7 +436,9 @@ pub async fn search_project_inner(
     let mut vector_hits = 0;
     if let Some(embedding) = query_embedding {
         if !embedding.is_empty() {
-            match search_by_embedding(&project_path, embedding, limit.max(10)).await {
+            // Keep the candidate pool independent of `top_k`: a page's vector
+            // rank, and so its RRF score, must not change with the window size.
+            match search_by_embedding(&project_path, embedding, MAX_RESULTS).await {
                 Ok(vector_results) => {
                     vector_hits = vector_results.len();
                     for (idx, vr) in vector_results.iter().enumerate() {
@@ -2243,6 +2245,61 @@ mod tests {
         assert_eq!(out.results[0].title, "Attention");
         assert!(out.results[0].title_match);
         assert!(out.results[0].score > 100.0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn vector_scores_do_not_depend_on_top_k() {
+        let root = tmp_project();
+        let project_path = root.to_string_lossy().to_string();
+        let chunk = |chunk_index: u32, distance: f32| vectorstore::ChunkUpsertInput {
+            chunk_index,
+            chunk_text: "tool".to_string(),
+            heading_path: String::new(),
+            embedding: vec![1.0, distance],
+        };
+        // One long page whose chunks alone fill a 30-chunk candidate window.
+        write_page(&root, "wiki/concepts/long.md", "# Long\n\ntool");
+        vectorstore::vector_upsert_chunks(
+            project_path.clone(),
+            "concepts/long".to_string(),
+            (0..30).map(|i| chunk(i, 0.0)).collect(),
+        )
+        .await
+        .unwrap();
+        for i in 1..=15 {
+            let id = format!("concepts/page-{i:02}");
+            write_page(&root, &format!("wiki/{id}.md"), "# Page\n\ntool");
+            vectorstore::vector_upsert_chunks(
+                project_path.clone(),
+                id,
+                vec![chunk(0, i as f32 * 0.1)],
+            )
+            .await
+            .unwrap();
+        }
+
+        let search = |top_k| {
+            search_project_inner(
+                project_path.clone(),
+                "tool".to_string(),
+                top_k,
+                false,
+                Some(vec![1.0, 0.0]),
+            )
+        };
+        let ranking = |response: ProjectSearchResponse| {
+            response
+                .results
+                .into_iter()
+                .map(|result| (result.path, result.score))
+                .collect::<Vec<_>>()
+        };
+        let top_10 = ranking(search(10).await.unwrap());
+        let top_15 = ranking(search(15).await.unwrap());
+
+        assert_eq!(top_10.len(), 10);
+        assert_eq!(top_10, top_15[..10]);
         let _ = fs::remove_dir_all(root);
     }
 
