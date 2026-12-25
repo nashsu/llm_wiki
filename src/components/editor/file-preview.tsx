@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react"
 import { useTranslation } from "react-i18next"
+import i18n from "@/i18n"
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist"
 import { getFileSize, readFileAsBase64 } from "@/commands/fs"
 import {
@@ -55,6 +56,7 @@ export function FilePreview({ filePath, textContent }: FilePreviewProps) {
 }
 
 function FilePreviewContent({ filePath, textContent }: FilePreviewProps) {
+  const { t } = useTranslation()
   const category = getFileCategory(filePath)
   const fileName = getFileName(filePath)
   const extension = getFileExtension(filePath)
@@ -85,7 +87,7 @@ function FilePreviewContent({ filePath, textContent }: FilePreviewProps) {
       }
       return <CodePreview filePath={filePath} content={textContent} />
     case "text":
-      return <TextPreview filePath={filePath} content={textContent} label="Text" />
+      return <TextPreview filePath={filePath} content={textContent} label={t("preview.pdfText", "Text")} />
     case "document":
       if (isExtractedTextPreviewFile(filePath)) {
         return <TextPreview filePath={filePath} content={textContent} label={extractedTextLabel(filePath)} />
@@ -205,7 +207,7 @@ function PdfPreview({ filePath, content }: { filePath: string; content: string }
       <button type="button" onClick={() => void openPath(filePath)} className="rounded p-1 hover:bg-muted" title={t("preview.openWithSystem")} aria-label={t("preview.openWithSystem")}><ExternalLink className="h-3.5 w-3.5" /></button>
     </div>
     <div className="min-h-0 flex-1 overflow-hidden rounded-md border bg-white">
-      {showText ? <TextPreview filePath={filePath} content={content} label="PDF text" /> : loading ? (
+      {showText ? <TextPreview filePath={filePath} content={content} label={t("preview.pdfTextLabel", "PDF text")} /> : loading ? (
         <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("preview.pdfLoading")}</div>
       ) : loadError ? (
         <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
@@ -349,10 +351,10 @@ function isAgentWorkspacePath(filePath: string): boolean {
 function extractedTextLabel(filePath: string): string {
   switch (getFileExtension(filePath)) {
     case "doc":
-      return "Word DOC (extracted text)"
+      return i18n.t("preview.extracted.doc", "Word DOC (extracted text)")
     case "docx":
     case "docm":
-      return "Word DOCX (extracted text)"
+      return i18n.t("preview.extracted.docx", "Word DOCX (extracted text)")
     case "ppt":
     case "pps":
     case "pot":
@@ -360,20 +362,20 @@ function extractedTextLabel(filePath: string): string {
     case "pptm":
     case "ppsx":
     case "ppsm":
-      return "PowerPoint (extracted text)"
+      return i18n.t("preview.extracted.powerpoint", "PowerPoint (extracted text)")
     case "xls":
     case "xlsx":
     case "xlsm":
     case "xlsb":
-      return "Spreadsheet (extracted text)"
+      return i18n.t("preview.extracted.spreadsheet", "Spreadsheet (extracted text)")
     case "odt":
     case "ods":
     case "odp":
-      return "OpenDocument (extracted text)"
+      return i18n.t("preview.extracted.opendocument", "OpenDocument (extracted text)")
     case "rtf":
-      return "Rich Text Format (extracted text)"
+      return i18n.t("preview.extracted.rtf", "Rich Text Format (extracted text)")
     default:
-      return "Extracted text"
+      return i18n.t("preview.extracted.default", "Extracted text")
   }
 }
 

@@ -5,19 +5,14 @@ import type { SettingsDraft, DraftSetter } from "../settings-types"
 import type { AppTheme } from "@/lib/theme"
 import { useState, useEffect } from "react"
 import { MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL, ZOOM_STEP, clampZoomLevel, roundZoomLevel } from "@/stores/zoom-store"
+import { UI_LANGUAGES, normalizeUiLanguage, type UiLanguage } from "@/i18n/language"
+import { saveLanguage } from "@/lib/project-store"
 
 interface Props {
   draft: SettingsDraft
   setDraft: DraftSetter
   onThemeChange?: (theme: AppTheme) => void
 }
-
-const UI_LANGUAGES = [
-  { value: "en", label: "English" },
-  { value: "it", label: "Italiano" },
-  { value: "zh", label: "中文" },
-  { value: "ru", label: "Русский" },
-]
 
 const THEMES = [
   { value: "light" as const, labelKey: "settings.sections.interface.themeLight" },
@@ -26,9 +21,22 @@ const THEMES = [
 ]
 
 export function InterfaceSection({ draft, setDraft, onThemeChange }: Props) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const level = draft.zoomLevel
   const [inputText, setInputText] = useState(String(Math.round(level * 100)))
+
+  // Switching the UI language takes effect immediately (no need to press
+  // Save) and is persisted right away, so the whole app — including this
+  // settings view — re-renders in the chosen language at once.
+  const handleLanguageChange = (lang: UiLanguage) => {
+    setDraft("uiLanguage", lang)
+    if (normalizeUiLanguage(i18n.language) !== lang) {
+      void i18n.changeLanguage(lang)
+    }
+    void saveLanguage(lang).catch((err) => {
+      console.warn("[settings] failed to persist UI language:", err)
+    })
+  }
 
   // Sync local input text when draft changes externally (e.g. +/− buttons)
   useEffect(() => {
@@ -62,12 +70,13 @@ export function InterfaceSection({ draft, setDraft, onThemeChange }: Props) {
         <Label>{t("settings.sections.interface.uiLanguage")}</Label>
         <div className="flex flex-wrap gap-2">
           {UI_LANGUAGES.map((l) => {
-            const active = draft.uiLanguage === l.value
+            const active = normalizeUiLanguage(draft.uiLanguage) === l.value
             return (
               <button
                 key={l.value}
                 type="button"
-                onClick={() => setDraft("uiLanguage", l.value)}
+                aria-pressed={active}
+                onClick={() => handleLanguageChange(l.value)}
                 className={`rounded-md border px-3 py-1.5 text-sm transition-colors ${
                   active
                     ? "border-primary bg-primary text-primary-foreground"

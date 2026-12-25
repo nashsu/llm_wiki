@@ -28,6 +28,8 @@ export interface LlmPreset {
   label: string
   /** Short subtitle shown under the label. */
   hint?: string
+  /** Optional i18n key for the subtitle; falls back to `hint` when missing. */
+  hintKey?: string
   /** Underlying provider dispatch key (see llm-providers.ts). */
   provider: Provider
   /** Suggested base URL. `customEndpoint` for custom, `ollamaUrl` for ollama, ignored for built-ins. */
@@ -64,6 +66,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "anthropic",
     label: "Anthropic (Claude)",
     hint: "Official Claude API",
+    hintKey: "settings.sections.llm.presetHints.anthropic",
     provider: "anthropic",
     defaultModel: "claude-sonnet-4-5-20250929",
     // Cross-referenced with hermes-agent/hermes_cli/models.py:233-242.
@@ -85,6 +88,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "claude-code-cli",
     label: "Claude Code CLI (local)",
     hint: "Uses the local `claude` binary — no API key needed",
+    hintKey: "settings.sections.llm.presetHints.claudeCodeCli",
     provider: "claude-code",
     defaultModel: "claude-sonnet-4-6",
     // Mirrors anthropic preset; the CLI forwards to the same Anthropic
@@ -103,6 +107,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "codex-cli",
     label: "Codex CLI (local)",
     hint: "Uses the local `codex` binary — no API key needed",
+    hintKey: "settings.sections.llm.presetHints.codexCli",
     provider: "codex-cli",
     defaultModel: "gpt-5.4-mini",
     suggestedModels: [
@@ -118,6 +123,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "openai",
     label: "OpenAI (GPT)",
     hint: "Official OpenAI API",
+    hintKey: "settings.sections.llm.presetHints.openai",
     provider: "openai",
     defaultModel: "gpt-4o",
     // Current public GPT models on api.openai.com. Reasoning models and
@@ -140,6 +146,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "google",
     label: "Google (Gemini)",
     hint: "Generative Language API",
+    hintKey: "settings.sections.llm.presetHints.google",
     provider: "google",
     defaultModel: "gemini-2.5-flash",
     // 2.5 generation is the current stable; 2.0 kept as fallback.
@@ -158,6 +165,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "azure",
     label: "Azure OpenAI",
     hint: "Azure OpenAI resource endpoint; Model field is the deployment name",
+    hintKey: "settings.sections.llm.presetHints.azure",
     provider: "azure",
     baseUrl: "https://your-resource.openai.azure.com",
     defaultModel: "your-deployment-name",
@@ -498,6 +506,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "ollama-local",
     label: "Ollama (Local)",
     hint: "Self-hosted llama.cpp / Ollama",
+    hintKey: "settings.sections.llm.presetHints.ollamaLocal",
     provider: "ollama",
     baseUrl: "http://localhost:11434",
     // Intentionally no suggestedModels: local set depends on what the
@@ -525,6 +534,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     id: "custom",
     label: "Custom",
     hint: "Any OpenAI- or Anthropic-compatible endpoint",
+    hintKey: "settings.sections.llm.presetHints.custom",
     provider: "custom",
     // Wire protocol is chosen via the "API 模式" toggle in the expanded
     // panel — no need for separate presets per mode. User supplies the
@@ -541,6 +551,7 @@ export function availableLlmPresets(customPresets: CustomLlmPreset[] = []): LlmP
       id: preset.id,
       label: preset.label,
       hint: "Custom OpenAI- or Anthropic-compatible endpoint",
+      hintKey: "settings.sections.llm.presetHints.custom",
       provider: "custom" as const,
       apiMode: "chat_completions" as const,
     })),

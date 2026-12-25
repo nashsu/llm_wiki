@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog"
 import { invoke } from "@tauri-apps/api/core"
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart"
 import i18n from "@/i18n"
+import { normalizeUiLanguage } from "@/i18n/language"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useLintStore } from "@/stores/lint-store"
@@ -408,7 +409,7 @@ function App() {
         } catch (err) {
           console.warn("[general] failed to sync autostart:", err)
         }
-        const savedLang = await loadLanguage()
+        const savedLang = normalizeUiLanguage(await loadLanguage())
         if (savedLang) {
           await i18n.changeLanguage(savedLang)
         }
@@ -650,7 +651,7 @@ function App() {
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center bg-background text-muted-foreground">
-        Loading...
+        {i18n.t("common.loading", "Loading...")}
       </div>
     )
   }

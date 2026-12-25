@@ -25,27 +25,34 @@ const SEARCH_PROVIDERS = [
     id: "ollama",
     label: "Ollama",
     hint: "Ollama Web Search API",
+    hintKey: "settings.sections.webSearch.providerHints.ollama",
     keyPlaceholder: "Enter your Ollama API key (ollama.com)",
+    keyPlaceholderKey: "settings.sections.webSearch.providerKeyPlaceholders.ollama",
     configKind: "key",
   },
   {
     id: "tavily",
     label: "Tavily",
     hint: "General web search for Deep Research",
+    hintKey: "settings.sections.webSearch.providerHints.tavily",
     keyPlaceholder: "Enter your Tavily API key (tavily.com)",
+    keyPlaceholderKey: "settings.sections.webSearch.providerKeyPlaceholders.tavily",
     configKind: "key",
   },
   {
     id: "serpapi",
     label: "SerpApi",
     hint: "Google, Bing, DuckDuckGo, Scholar, News, Images, Videos, YouTube",
+    hintKey: "settings.sections.webSearch.providerHints.serpapi",
     keyPlaceholder: "Enter your SerpApi API key (serpapi.com)",
+    keyPlaceholderKey: "settings.sections.webSearch.providerKeyPlaceholders.serpapi",
     configKind: "key",
   },
   {
     id: "searxng",
     label: "SearXNG",
     hint: "Self-hosted metasearch via the SearXNG JSON API",
+    hintKey: "settings.sections.webSearch.providerHints.searxng",
     urlPlaceholder: "https://search.example.com",
     configKind: "url",
   },
@@ -53,20 +60,25 @@ const SEARCH_PROVIDERS = [
     id: "firecrawl",
     label: "Firecrawl",
     hint: "Anonymous or authenticated Firecrawl Search API",
+    hintKey: "settings.sections.webSearch.providerHints.firecrawl",
     configKind: "none",
   },
   {
     id: "brave",
     label: "Brave Search",
     hint: "Independent index with privacy focus (api.search.brave.com)",
+    hintKey: "settings.sections.webSearch.providerHints.brave",
     keyPlaceholder: "Enter your Brave Search API subscription token",
+    keyPlaceholderKey: "settings.sections.webSearch.providerKeyPlaceholders.brave",
     configKind: "key",
   },
   {
     id: "bocha",
     label: "Bocha Search",
     hint: "Chinese and global web search via Bocha AI",
+    hintKey: "settings.sections.webSearch.providerHints.bocha",
     keyPlaceholder: "Enter your Bocha API key (open.bocha.cn)",
+    keyPlaceholderKey: "settings.sections.webSearch.providerKeyPlaceholders.bocha",
     configKind: "key",
   },
 ] as const
@@ -340,7 +352,7 @@ export function WebSearchSection() {
                     )}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                    {provider.hint}
+                    {t(provider.hintKey, provider.hint)}
                   </div>
                 </button>
 
@@ -406,7 +418,7 @@ export function WebSearchSection() {
                         type="password"
                         value={override?.apiKey ?? ""}
                         onChange={(e) => updateProvider(provider.id, { apiKey: e.target.value })}
-                        placeholder={provider.keyPlaceholder}
+                        placeholder={t(provider.keyPlaceholderKey, provider.keyPlaceholder)}
                       />
                       {provider.id === "ollama" && (
                         <p className="text-xs text-muted-foreground">

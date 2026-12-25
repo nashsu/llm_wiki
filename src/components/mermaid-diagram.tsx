@@ -1,6 +1,7 @@
 import { Children, isValidElement, useEffect, useRef, useState, type ReactNode } from "react"
 import { AlertTriangle, X, ZoomIn } from "lucide-react"
 import { useTranslation } from "react-i18next"
+import i18n from "@/i18n"
 
 interface MermaidDiagramProps {
   code: string
@@ -226,7 +227,7 @@ function summarizeMermaidError(error: string): string {
     .split("\n")
     .map((line) => line.trim())
     .find((line) => line && !/^error:/i.test(line))
-  return firstUsefulLine || "Check the diagram syntax in the Mermaid code block."
+  return firstUsefulLine || i18n.t("mermaid.checkSyntax", "Check the diagram syntax in the Mermaid code block.")
 }
 
 export function unwrapMermaidPre(children: ReactNode): ReactNode | null {

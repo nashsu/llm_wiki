@@ -14,7 +14,8 @@
     "showDetails": "查看解析器详情",
     "enlarge": "放大图表",
     "rendering": "正在渲染图表……",
-    "diagram": "图表"
+    "diagram": "图表",
+    "checkSyntax": "请检查 Mermaid 代码块中的图表语法。"
   },
   "nav": {
     "chat": "对话",
@@ -94,7 +95,7 @@
       "createFailed": "无法创建缺失页面。",
       "emptyDraftError": "模型返回了空白草稿。"
     },
-    "frontmatter": { "origin": "来源", "more": "更多" },
+    "frontmatter": { "origin": "来源", "more": "更多", "sources": "来源资料", "related": "相关" },
     "rawMarkdownEditor": "Markdown 源码编辑器"
   },
   "research": {
@@ -368,7 +369,10 @@
       "reading_context": "读取上下文",
       "writing": "生成回答",
       "resultCount": "{{count}} 条结果"
-    }
+    },
+    "moreOutputs": "还有 {{n}} 条…",
+    "moreCitedPages": "还有 {{n}} 条引用…",
+    "inputPlaceholder": "输入消息…（Enter 发送，Shift+Enter 换行）"
   },
   "search": {
     "title": "搜索",
@@ -455,7 +459,9 @@
     "affectedPages": "相关页面",
     "allClear": "一切正常，无需审阅",
     "resolvedDivider": "— 已解决 —",
-    "actionFailed": "操作失败，该条目仍保持待处理，可以重试：{{error}}"
+    "actionFailed": "操作失败，该条目仍保持待处理，可以重试：{{error}}",
+    "savedToWiki": "已保存到 Wiki",
+    "deleted": "已删除"
   },
   "settings": {
     "title": "设置",
@@ -626,6 +632,20 @@
           "hint": "控制聊天时的推理强度；文档摄取使用下方的独立设置。",
           "ingestTitle": "导入时的推理",
           "ingestHint": "通常应关闭：导入需要结构化输出，推理只会增加耗时而无助于质量。仅当模型拒绝在关闭推理的情况下运行时才调高。"
+        },
+        "contextSizeM": "{{value}}M 字符",
+        "contextSizeK": "{{value}}K 字符",
+        "contextSizeRaw": "{{value}} 字符",
+        "contextWikiShare": "约 {{value}}K 字符用于 Wiki 内容",
+        "presetHints": {
+          "anthropic": "Claude 官方 API",
+          "claudeCodeCli": "使用本机 `claude` 命令，无需 API Key",
+          "codexCli": "使用本机 `codex` 命令，无需 API Key",
+          "openai": "OpenAI 官方 API",
+          "google": "Google Generative Language API",
+          "azure": "Azure OpenAI 资源端点；模型字段填写部署名称",
+          "ollamaLocal": "自建 llama.cpp / Ollama",
+          "custom": "任意 OpenAI 或 Anthropic 兼容端点"
         }
       },
       "embedding": {
@@ -703,7 +723,8 @@
         "costPoint1": "每张新图触发一次视觉模型调用（约 500-2000 token，取决于模型和 thinking 模式）。",
         "costPoint2": "Caption 按图片字节 SHA-256 缓存。跨文档重复的 logo / 通用图表模板只调用 ONE 次。",
         "costPoint3": "Rust 端过滤掉小于 100×100 像素的图，并限制每文档最多 500 张 —— 病态 PDF 不会无限放大费用。",
-        "costPoint4": "批量 ingest 推荐用本地视觉模型（LM Studio / Ollama 跑 Qwen2.5-VL）；托管视觉 API 留给少量高价值文档。"
+        "costPoint4": "批量 ingest 推荐用本地视觉模型（LM Studio / Ollama 跑 Qwen2.5-VL）；托管视觉 API 留给少量高价值文档。",
+        "providerCustom": "自定义（OpenAI 兼容）"
       },
       "webSearch": {
         "title": "外部信息源",
@@ -749,7 +770,23 @@
         "firecrawlIpBlocked": "Firecrawl 匿名搜索已被当前 IP 拦截。请切换其他网页搜索 Provider，或尝试更换网络。",
         "firecrawlNetworkError": "无法连接 Firecrawl Search。请检查网络，或切换其他网页搜索 Provider。",
         "firecrawlInvalidJson": "Firecrawl 返回了无效响应。请稍后重试，或切换其他网页搜索 Provider。",
-        "configureBeforeTesting": "请先配置"
+        "configureBeforeTesting": "请先配置",
+        "providerHints": {
+          "ollama": "Ollama 网页搜索 API",
+          "tavily": "用于深度研究的通用网页搜索",
+          "serpapi": "支持 Google、Bing、DuckDuckGo、学术、新闻、图片、视频、YouTube",
+          "searxng": "通过 SearXNG JSON API 自建元搜索",
+          "firecrawl": "匿名或带鉴权的 Firecrawl 搜索 API",
+          "brave": "注重隐私的独立索引（api.search.brave.com）",
+          "bocha": "通过博查 AI 进行中文与全球网页搜索"
+        },
+        "providerKeyPlaceholders": {
+          "ollama": "输入你的 Ollama API Key（ollama.com）",
+          "tavily": "输入你的 Tavily API Key（tavily.com）",
+          "serpapi": "输入你的 SerpApi API Key（serpapi.com）",
+          "brave": "输入你的 Brave Search API 订阅令牌",
+          "bocha": "输入你的博查 API Key（open.bocha.cn）"
+        }
       },
       "network": {
         "title": "网络",
@@ -1052,7 +1089,17 @@
     "pdfPage": "页码",
     "pdfLoading": "正在加载 PDF...",
     "pdfLoadError": "无法渲染此 PDF。你可以重试或使用系统应用打开。",
-    "pdfTooLarge": "此 PDF 文件过大，无法在应用内预览。请使用系统应用打开。"
+    "pdfTooLarge": "此 PDF 文件过大，无法在应用内预览。请使用系统应用打开。",
+    "pdfTextLabel": "PDF 文本",
+    "extracted": {
+      "doc": "Word DOC（提取文本）",
+      "docx": "Word DOCX（提取文本）",
+      "powerpoint": "PowerPoint（提取文本）",
+      "spreadsheet": "电子表格（提取文本）",
+      "opendocument": "OpenDocument（提取文本）",
+      "rtf": "RTF（提取文本）",
+      "default": "提取的文本"
+    }
   },
   "activity": {
     "processing": "处理中：{{title}}",
@@ -1096,7 +1143,9 @@
   "fileTree": {
     "noProject": "未打开项目",
     "openProjectFolder": "打开项目目录",
-    "openProjectFolderFailed": "无法打开项目目录。"
+    "openProjectFolderFailed": "无法打开项目目录。",
+    "confirmDeleteHint": "再次点击删除 {{name}} 并清理引用",
+    "deleting": "正在删除 {{name}}…"
   },
   "graph": {
     "openProject": "打开项目以查看关系图",
@@ -1168,7 +1217,9 @@
       "thesis": "论点",
       "methodology": "方法论",
       "other": "其他"
-    }
+    },
+    "buildFailed": "构建关系图失败",
+    "nodeLinks": "{{n}} 条链接"
   },
   "time": {
     "justNow": "刚刚",

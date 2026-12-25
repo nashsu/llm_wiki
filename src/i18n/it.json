@@ -14,7 +14,8 @@
     "showDetails": "Mostra i dettagli del parser",
     "enlarge": "Ingrandisci il diagramma",
     "rendering": "Rendering del diagramma...",
-    "diagram": "Diagramma"
+    "diagram": "Diagramma",
+    "checkSyntax": "Controlla la sintassi del diagramma nel blocco di codice Mermaid."
   },
   "nav": {
     "chat": "Chat",
@@ -94,7 +95,7 @@
       "createFailed": "Non è stato possibile creare la pagina mancante.",
       "emptyDraftError": "Il modello ha restituito una bozza vuota."
     },
-    "frontmatter": { "origin": "Origine", "more": "Altro" },
+    "frontmatter": { "origin": "Origine", "more": "Altro", "sources": "Fonti", "related": "Correlati" },
     "rawMarkdownEditor": "Editor Markdown grezzo"
   },
   "research": {
@@ -368,7 +369,10 @@
       "reading_context": "Lettura del contesto",
       "writing": "Scrittura della risposta",
       "resultCount": "risultati: {{count}}"
-    }
+    },
+    "moreOutputs": "+{{n}} altri...",
+    "moreCitedPages": "+{{n}} altre...",
+    "inputPlaceholder": "Scrivi un messaggio... (Invio per inviare, Maiusc+Invio per andare a capo)"
   },
   "search": {
     "title": "Ricerca",
@@ -455,7 +459,9 @@
     "affectedPages": "Pagine",
     "allClear": "Tutto a posto — niente da revisionare",
     "resolvedDivider": "— Risolti —",
-    "actionFailed": "L'azione non è riuscita e resta in sospeso. Puoi riprovare: {{error}}"
+    "actionFailed": "L'azione non è riuscita e resta in sospeso. Puoi riprovare: {{error}}",
+    "savedToWiki": "Salvato nel Wiki",
+    "deleted": "Eliminato"
   },
   "settings": {
     "title": "Impostazioni",
@@ -626,6 +632,20 @@
           "hint": "Controlla il ragionamento per la chat. L'elaborazione dei documenti usa l'impostazione separata qui sotto.",
           "ingestTitle": "Ragionamento durante l'ingest",
           "ingestHint": "Di norma va tenuto spento: l'ingest chiede output strutturato e il ragionamento costa tempo senza migliorarlo. Alzalo solo se il modello si rifiuta di funzionare con il ragionamento disattivato."
+        },
+        "contextSizeM": "{{value}}M caratteri",
+        "contextSizeK": "{{value}}K caratteri",
+        "contextSizeRaw": "{{value}} caratteri",
+        "contextWikiShare": "~{{value}}K caratteri per il contenuto del Wiki",
+        "presetHints": {
+          "anthropic": "API ufficiale di Claude",
+          "claudeCodeCli": "Usa il binario locale `claude`: nessuna API key richiesta",
+          "codexCli": "Usa il binario locale `codex`: nessuna API key richiesta",
+          "openai": "API ufficiale di OpenAI",
+          "google": "API Generative Language di Google",
+          "azure": "Endpoint della risorsa Azure OpenAI; il campo Modello è il nome della distribuzione",
+          "ollamaLocal": "llama.cpp / Ollama self-hosted",
+          "custom": "Qualsiasi endpoint compatibile con OpenAI o Anthropic"
         }
       },
       "embedding": {
@@ -703,7 +723,8 @@
         "costPoint1": "Ogni nuova immagine genera una chiamata all'LLM di visione (~500-2000 token a seconda del modello e della modalità di ragionamento).",
         "costPoint2": "Le didascalie sono in cache per SHA-256 dei byte dell'immagine. Loghi duplicati e template di grafici condivisi tra documenti costano UNA sola chiamata.",
         "costPoint3": "Un filtro lato Rust scarta le immagini più piccole di 100×100 px e si ferma a 500 immagini per fonte: i PDF fuori norma non possono far esplodere la spesa.",
-        "costPoint4": "Per l'elaborazione di grandi volumi preferisci un modello di visione locale (Qwen2.5-VL con LM Studio / Ollama); riserva le API di visione remote ai singoli documenti critici."
+        "costPoint4": "Per l'elaborazione di grandi volumi preferisci un modello di visione locale (Qwen2.5-VL con LM Studio / Ollama); riserva le API di visione remote ai singoli documenti critici.",
+        "providerCustom": "Personalizzato (compatibile OpenAI)"
       },
       "webSearch": {
         "title": "Fonti di informazione esterne",
@@ -749,7 +770,23 @@
         "firecrawlIpBlocked": "La ricerca anonima di Firecrawl è bloccata per questo IP. Scegli un altro provider di ricerca web o prova con un'altra rete.",
         "firecrawlNetworkError": "Impossibile raggiungere Firecrawl Search. Controlla la rete o scegli un altro provider di ricerca web.",
         "firecrawlInvalidJson": "Firecrawl ha restituito una risposta non valida. Riprova più tardi o scegli un altro provider di ricerca web.",
-        "configureBeforeTesting": "Configura prima"
+        "configureBeforeTesting": "Configura prima",
+        "providerHints": {
+          "ollama": "API di ricerca web di Ollama",
+          "tavily": "Ricerca web generica per la ricerca approfondita",
+          "serpapi": "Google, Bing, DuckDuckGo, Scholar, News, Immagini, Video, YouTube",
+          "searxng": "Metaricerca self-hosted tramite l'API JSON di SearXNG",
+          "firecrawl": "API di ricerca Firecrawl anonima o autenticata",
+          "brave": "Indice indipendente attento alla privacy (api.search.brave.com)",
+          "bocha": "Ricerca web cinese e globale tramite Bocha AI"
+        },
+        "providerKeyPlaceholders": {
+          "ollama": "Inserisci la tua API key di Ollama (ollama.com)",
+          "tavily": "Inserisci la tua API key di Tavily (tavily.com)",
+          "serpapi": "Inserisci la tua API key di SerpApi (serpapi.com)",
+          "brave": "Inserisci il token di abbonamento dell'API Brave Search",
+          "bocha": "Inserisci la tua API key di Bocha (open.bocha.cn)"
+        }
       },
       "network": {
         "title": "Rete",
@@ -1052,7 +1089,17 @@
     "pdfPage": "Pagina",
     "pdfLoading": "Caricamento del PDF...",
     "pdfLoadError": "Impossibile visualizzare il PDF. Puoi riprovare oppure aprirlo con l'app di sistema.",
-    "pdfTooLarge": "Questo PDF è troppo grande per l'anteprima integrata. Aprilo con l'app di sistema."
+    "pdfTooLarge": "Questo PDF è troppo grande per l'anteprima integrata. Aprilo con l'app di sistema.",
+    "pdfTextLabel": "Testo PDF",
+    "extracted": {
+      "doc": "Word DOC (testo estratto)",
+      "docx": "Word DOCX (testo estratto)",
+      "powerpoint": "PowerPoint (testo estratto)",
+      "spreadsheet": "Foglio di calcolo (testo estratto)",
+      "opendocument": "OpenDocument (testo estratto)",
+      "rtf": "Rich Text Format (testo estratto)",
+      "default": "Testo estratto"
+    }
   },
   "activity": {
     "processing": "Elaborazione: {{title}}",
@@ -1096,7 +1143,9 @@
   "fileTree": {
     "noProject": "Nessun progetto aperto",
     "openProjectFolder": "Apri la cartella del progetto",
-    "openProjectFolderFailed": "Impossibile aprire la cartella del progetto."
+    "openProjectFolderFailed": "Impossibile aprire la cartella del progetto.",
+    "confirmDeleteHint": "Fai clic di nuovo per eliminare {{name}} e ripulire i riferimenti",
+    "deleting": "Eliminazione di {{name}}…"
   },
   "graph": {
     "openProject": "Apri un progetto per vedere il grafo",
@@ -1168,7 +1217,9 @@
       "thesis": "Tesi",
       "methodology": "Metodologia",
       "other": "Altro"
-    }
+    },
+    "buildFailed": "Impossibile costruire il grafo",
+    "nodeLinks": "{{n}} collegamenti"
   },
   "time": {
     "justNow": "adesso",

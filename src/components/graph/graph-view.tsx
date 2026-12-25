@@ -24,6 +24,7 @@ import { applyGraphFilters, hasActiveGraphFilters, type GraphFilterState } from 
 import { applyGraphSearch } from "@/lib/graph-search"
 import { wikiTypeLabel } from "@/lib/wiki-page-types"
 import { useTranslation } from "react-i18next"
+import i18n from "@/i18n"
 
 const NODE_TYPE_COLORS: Record<string, string> = {
   entity: "#60a5fa",    // blue-400
@@ -716,7 +717,7 @@ export function GraphView() {
       lastLoadedVersion.current = useWikiStore.getState().dataVersion
     } catch (err) {
       if (requestId !== graphLoadRequest.current) return
-      const message = err instanceof Error ? err.message : "Failed to build graph"
+      const message = err instanceof Error ? err.message : i18n.t("graph.buildFailed", "Failed to build graph")
       setError(message)
     } finally {
       if (requestId === graphLoadRequest.current) setLoading(false)
@@ -1363,7 +1364,12 @@ export function GraphView() {
             >
               <div className="border-b px-3 py-2">
                 <div className="truncate font-medium text-foreground">{contextNode.label}</div>
-                <div className="text-muted-foreground">{contextNode.linkCount} links</div>
+                <div className="text-muted-foreground">
+                  {t("graph.nodeLinks", {
+                    n: contextNode.linkCount,
+                    defaultValue: "{{n}} links",
+                  })}
+                </div>
               </div>
               <button
                 type="button"

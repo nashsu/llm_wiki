@@ -9,8 +9,8 @@ interface Props {
   setDraft: DraftSetter
 }
 
-const PROVIDER_OPTIONS: Array<{ value: SettingsDraft["multimodalProvider"]; label: string }> = [
-  { value: "custom", label: "Custom (OpenAI-compat)" },
+const PROVIDER_OPTIONS: Array<{ value: SettingsDraft["multimodalProvider"]; label: string; labelKey?: string }> = [
+  { value: "custom", label: "Custom (OpenAI-compat)", labelKey: "settings.sections.multimodal.providerCustom" },
   { value: "openai", label: "OpenAI" },
   { value: "anthropic", label: "Anthropic" },
   { value: "google", label: "Google (Gemini)" },
@@ -159,7 +159,7 @@ export function MultimodalSection({ draft, setDraft }: Props) {
                 >
                   {PROVIDER_OPTIONS.map((p) => (
                     <option key={p.value} value={p.value}>
-                      {p.label}
+                      {p.labelKey ? t(p.labelKey, p.label) : p.label}
                     </option>
                   ))}
                 </select>

@@ -106,7 +106,7 @@ export function PreviewPanel() {
   if (!selectedFile) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-        Select a file to preview
+        {t("preview.selectFile")}
       </div>
     )
   }

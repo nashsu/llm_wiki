@@ -1111,7 +1111,10 @@ function CitedReferencesPanel({
                 onClick={() => setOutputsExpanded(true)}
                 className="w-full text-center text-[10px] text-primary/70 hover:text-primary pt-0.5"
               >
-                +{generatedOutputs.length - MAX_COLLAPSED} more...
+                {t("chat.moreOutputs", {
+                  n: generatedOutputs.length - MAX_COLLAPSED,
+                  defaultValue: "+{{n}} more...",
+                })}
               </button>
             )}
           </div>
@@ -1223,7 +1226,10 @@ function CitedReferencesPanel({
             onClick={() => setExpanded(true)}
             className="w-full text-center text-[10px] text-muted-foreground hover:text-primary pt-0.5"
           >
-            +{citedPages.length - MAX_COLLAPSED} more...
+            {t("chat.moreCitedPages", {
+              n: citedPages.length - MAX_COLLAPSED,
+              defaultValue: "+{{n}} more...",
+            })}
           </button>
         )}
           </div>

@@ -14,7 +14,8 @@
     "showDetails": "Показать сведения парсера",
     "enlarge": "Увеличить диаграмму",
     "rendering": "Отрисовка диаграммы...",
-    "diagram": "Диаграмма"
+    "diagram": "Диаграмма",
+    "checkSyntax": "Проверьте синтаксис диаграммы в блоке кода Mermaid."
   },
   "nav": {
     "chat": "Чат",
@@ -94,7 +95,7 @@
       "createFailed": "Не удалось создать недостающую страницу.",
       "emptyDraftError": "Модель вернула пустой черновик."
     },
-    "frontmatter": { "origin": "Источник", "more": "Ещё" },
+    "frontmatter": { "origin": "Источник", "more": "Ещё", "sources": "Источники", "related": "Связанные" },
     "rawMarkdownEditor": "Редактор исходного Markdown"
   },
   "research": {
@@ -368,7 +369,10 @@
       "reading_context": "Чтение контекста",
       "writing": "Написание ответа",
       "resultCount": "результаты: {{count}}"
-    }
+    },
+    "moreOutputs": "Ещё {{n}}…",
+    "moreCitedPages": "Ещё {{n}} ссылок…",
+    "inputPlaceholder": "Введите сообщение… (Enter — отправить, Shift+Enter — новая строка)"
   },
   "search": {
     "title": "Поиск",
@@ -455,7 +459,9 @@
     "affectedPages": "Страницы",
     "allClear": "Всё в порядке — нечего ревьюировать",
     "resolvedDivider": "— Решённые —",
-    "actionFailed": "Действие не выполнено, элемент остаётся в ожидании. Можно повторить: {{error}}"
+    "actionFailed": "Действие не выполнено, элемент остаётся в ожидании. Можно повторить: {{error}}",
+    "savedToWiki": "Сохранено в Wiki",
+    "deleted": "Удалено"
   },
   "settings": {
     "title": "Настройки",
@@ -626,6 +632,20 @@
           "hint": "Управляет рассуждением в чате. Для обработки документов используется отдельная настройка ниже.",
           "ingestTitle": "Рассуждение при импорте",
           "ingestHint": "Обычно лучше выключить: импорт запрашивает структурированный вывод, а рассуждение отнимает время, не улучшая результат. Повышайте только если модель отказывается работать с выключенным рассуждением."
+        },
+        "contextSizeM": "{{value}}M символов",
+        "contextSizeK": "{{value}}K символов",
+        "contextSizeRaw": "{{value}} символов",
+        "contextWikiShare": "~{{value}}K символов для содержимого Wiki",
+        "presetHints": {
+          "anthropic": "Официальный API Claude",
+          "claudeCodeCli": "Использует локальный `claude`: API-ключ не нужен",
+          "codexCli": "Использует локальный `codex`: API-ключ не нужен",
+          "openai": "Официальный API OpenAI",
+          "google": "Google Generative Language API",
+          "azure": "Эндпоинт ресурса Azure OpenAI; поле «Модель» — имя развёртывания",
+          "ollamaLocal": "Локальный llama.cpp / Ollama",
+          "custom": "Любой эндпоинт, совместимый с OpenAI или Anthropic"
         }
       },
       "embedding": {
@@ -703,7 +723,8 @@
         "costPoint1": "Каждое новое изображение вызывает один запрос vision-LLM (~500–2000 токенов в зависимости от модели и режима размышления).",
         "costPoint2": "Подписи кэшируются по SHA-256 содержимого изображения. Одинаковые логотипы / общие шаблоны диаграмм в разных документах вызывают только ОДИН запрос.",
         "costPoint3": "Фильтр на стороне Rust отбрасывает изображения меньше 100×100 px и ограничивает 500 изображений на источник — проблемные PDF не смогут раздуть счёт.",
-        "costPoint4": "Для массовой обработки предпочитайте локальную vision-модель (Qwen2.5-VL через LM Studio / Ollama); внешние vision-API приберегите для редких важных документов."
+        "costPoint4": "Для массовой обработки предпочитайте локальную vision-модель (Qwen2.5-VL через LM Studio / Ollama); внешние vision-API приберегите для редких важных документов.",
+        "providerCustom": "Другой (совместимый с OpenAI)"
       },
       "webSearch": {
         "title": "Внешние источники информации",
@@ -749,7 +770,23 @@
         "firecrawlIpBlocked": "Анонимный поиск Firecrawl заблокирован для этого IP. Выберите другого провайдера веб-поиска или другую сеть.",
         "firecrawlNetworkError": "Не удалось связаться с Firecrawl Search. Проверьте сеть или выберите другого провайдера веб-поиска.",
         "firecrawlInvalidJson": "Firecrawl вернул неверный ответ. Попробуйте позже или выберите другого провайдера веб-поиска.",
-        "configureBeforeTesting": "Сначала настройте"
+        "configureBeforeTesting": "Сначала настройте",
+        "providerHints": {
+          "ollama": "API веб-поиска Ollama",
+          "tavily": "Общий веб-поиск для глубоких исследований",
+          "serpapi": "Google, Bing, DuckDuckGo, Scholar, новости, картинки, видео, YouTube",
+          "searxng": "Собственный метапоиск через JSON API SearXNG",
+          "firecrawl": "Анонимный или авторизованный Search API Firecrawl",
+          "brave": "Независимый индекс с упором на приватность (api.search.brave.com)",
+          "bocha": "Китайский и глобальный веб-поиск через Bocha AI"
+        },
+        "providerKeyPlaceholders": {
+          "ollama": "Введите ваш API-ключ Ollama (ollama.com)",
+          "tavily": "Введите ваш API-ключ Tavily (tavily.com)",
+          "serpapi": "Введите ваш API-ключ SerpApi (serpapi.com)",
+          "brave": "Введите токен подписки Brave Search API",
+          "bocha": "Введите ваш API-ключ Bocha (open.bocha.cn)"
+        }
       },
       "network": {
         "title": "Сеть",
@@ -1052,7 +1089,17 @@
     "pdfPage": "Страница",
     "pdfLoading": "Загрузка PDF...",
     "pdfLoadError": "Не удалось отобразить PDF. Вы можете попробовать снова или открыть его в системном приложении.",
-    "pdfTooLarge": "Этот PDF слишком велик для предпросмотра в приложении. Откройте его в системном приложении."
+    "pdfTooLarge": "Этот PDF слишком велик для предпросмотра в приложении. Откройте его в системном приложении.",
+    "pdfTextLabel": "Текст PDF",
+    "extracted": {
+      "doc": "Word DOC (извлечённый текст)",
+      "docx": "Word DOCX (извлечённый текст)",
+      "powerpoint": "PowerPoint (извлечённый текст)",
+      "spreadsheet": "Электронная таблица (извлечённый текст)",
+      "opendocument": "OpenDocument (извлечённый текст)",
+      "rtf": "Rich Text Format (извлечённый текст)",
+      "default": "Извлечённый текст"
+    }
   },
   "activity": {
     "processing": "Обработка: {{title}}",
@@ -1096,7 +1143,9 @@
   "fileTree": {
     "noProject": "Проект не открыт",
     "openProjectFolder": "Открыть папку проекта",
-    "openProjectFolderFailed": "Не удалось открыть папку проекта."
+    "openProjectFolderFailed": "Не удалось открыть папку проекта.",
+    "confirmDeleteHint": "Нажмите ещё раз, чтобы удалить {{name}} и очистить ссылки",
+    "deleting": "Удаление {{name}}…"
   },
   "graph": {
     "openProject": "Откройте проект, чтобы просмотреть граф",
@@ -1168,7 +1217,9 @@
       "thesis": "Тезис",
       "methodology": "Методология",
       "other": "Другое"
-    }
+    },
+    "buildFailed": "Не удалось построить граф",
+    "nodeLinks": "{{n}} связей"
   },
   "time": {
     "justNow": "только что",

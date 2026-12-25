@@ -14,7 +14,8 @@
     "showDetails": "Show parser details",
     "enlarge": "Enlarge diagram",
     "rendering": "Rendering diagram...",
-    "diagram": "Diagram"
+    "diagram": "Diagram",
+    "checkSyntax": "Check the diagram syntax in the Mermaid code block."
   },
   "nav": {
     "chat": "Chat",
@@ -94,7 +95,7 @@
       "createFailed": "The missing page could not be created.",
       "emptyDraftError": "The model returned an empty draft."
     },
-    "frontmatter": { "origin": "Origin", "more": "More" },
+    "frontmatter": { "origin": "Origin", "more": "More", "sources": "Sources", "related": "Related" },
     "rawMarkdownEditor": "Raw Markdown editor"
   },
   "research": {
@@ -368,7 +369,10 @@
       "reading_context": "Reading context",
       "writing": "Writing answer",
       "resultCount": "results: {{count}}"
-    }
+    },
+    "moreOutputs": "+{{n}} more...",
+    "moreCitedPages": "+{{n}} more...",
+    "inputPlaceholder": "Type a message... (Enter to send, Shift+Enter for newline)"
   },
   "search": {
     "title": "Search",
@@ -455,7 +459,9 @@
     "affectedPages": "Pages",
     "allClear": "All clear — nothing to review",
     "resolvedDivider": "— Resolved —",
-    "actionFailed": "The action failed and remains pending. You can retry: {{error}}"
+    "actionFailed": "The action failed and remains pending. You can retry: {{error}}",
+    "savedToWiki": "Saved to Wiki",
+    "deleted": "Deleted"
   },
   "settings": {
     "title": "Settings",
@@ -626,6 +632,20 @@
           "hint": "Controls reasoning for chat. Document ingest uses the separate setting below.",
           "ingestTitle": "Reasoning during ingest",
           "ingestHint": "Off is usually right: ingest asks for structured output and thinking costs time without helping. Raise it only if the model refuses to run with reasoning disabled."
+        },
+        "contextSizeM": "{{value}}M characters",
+        "contextSizeK": "{{value}}K characters",
+        "contextSizeRaw": "{{value}} characters",
+        "contextWikiShare": "~{{value}}K chars for wiki content",
+        "presetHints": {
+          "anthropic": "Official Claude API",
+          "claudeCodeCli": "Uses the local `claude` binary — no API key needed",
+          "codexCli": "Uses the local `codex` binary — no API key needed",
+          "openai": "Official OpenAI API",
+          "google": "Generative Language API",
+          "azure": "Azure OpenAI resource endpoint; Model field is the deployment name",
+          "ollamaLocal": "Self-hosted llama.cpp / Ollama",
+          "custom": "Any OpenAI- or Anthropic-compatible endpoint"
         }
       },
       "embedding": {
@@ -703,7 +723,8 @@
         "costPoint1": "Each new image triggers one vision-LLM call (~500-2000 tokens depending on model + thinking mode).",
         "costPoint2": "Captions are cached by SHA-256 of image bytes. Duplicate logos / shared chart templates across documents only ever incur ONE call.",
         "costPoint3": "Rust-side filter drops images smaller than 100×100 px and caps at 500 images per source — pathological PDFs can't blow up the bill.",
-        "costPoint4": "Prefer a local vision model (Qwen2.5-VL via LM Studio / Ollama) for bulk ingestion; reserve hosted vision APIs for one-off high-stakes documents."
+        "costPoint4": "Prefer a local vision model (Qwen2.5-VL via LM Studio / Ollama) for bulk ingestion; reserve hosted vision APIs for one-off high-stakes documents.",
+        "providerCustom": "Custom (OpenAI-compatible)"
       },
       "webSearch": {
         "title": "External Information Sources",
@@ -749,7 +770,23 @@
         "firecrawlIpBlocked": "Firecrawl anonymous search is blocked for this IP. Choose another Web Search provider or try a different network.",
         "firecrawlNetworkError": "Could not reach Firecrawl Search. Check your network or choose another Web Search provider.",
         "firecrawlInvalidJson": "Firecrawl returned an invalid response. Try again later or choose another Web Search provider.",
-        "configureBeforeTesting": "Configure first"
+        "configureBeforeTesting": "Configure first",
+        "providerHints": {
+          "ollama": "Ollama Web Search API",
+          "tavily": "General web search for Deep Research",
+          "serpapi": "Google, Bing, DuckDuckGo, Scholar, News, Images, Videos, YouTube",
+          "searxng": "Self-hosted metasearch via the SearXNG JSON API",
+          "firecrawl": "Anonymous or authenticated Firecrawl Search API",
+          "brave": "Independent index with privacy focus (api.search.brave.com)",
+          "bocha": "Chinese and global web search via Bocha AI"
+        },
+        "providerKeyPlaceholders": {
+          "ollama": "Enter your Ollama API key (ollama.com)",
+          "tavily": "Enter your Tavily API key (tavily.com)",
+          "serpapi": "Enter your SerpApi API key (serpapi.com)",
+          "brave": "Enter your Brave Search API subscription token",
+          "bocha": "Enter your Bocha API key (open.bocha.cn)"
+        }
       },
       "network": {
         "title": "Network",
@@ -1052,7 +1089,17 @@
     "pdfPage": "Page",
     "pdfLoading": "Loading PDF...",
     "pdfLoadError": "The PDF could not be rendered. You can retry or open it with the system app.",
-    "pdfTooLarge": "This PDF is too large for the in-app preview. Open it with the system app."
+    "pdfTooLarge": "This PDF is too large for the in-app preview. Open it with the system app.",
+    "pdfTextLabel": "PDF text",
+    "extracted": {
+      "doc": "Word DOC (extracted text)",
+      "docx": "Word DOCX (extracted text)",
+      "powerpoint": "PowerPoint (extracted text)",
+      "spreadsheet": "Spreadsheet (extracted text)",
+      "opendocument": "OpenDocument (extracted text)",
+      "rtf": "Rich Text Format (extracted text)",
+      "default": "Extracted text"
+    }
   },
   "activity": {
     "processing": "Processing: {{title}}",
@@ -1096,7 +1143,9 @@
   "fileTree": {
     "noProject": "No project open",
     "openProjectFolder": "Open project folder",
-    "openProjectFolderFailed": "Failed to open the project folder."
+    "openProjectFolderFailed": "Failed to open the project folder.",
+    "confirmDeleteHint": "Click again to delete {{name}} and clean up references",
+    "deleting": "Deleting {{name}}…"
   },
   "graph": {
     "openProject": "Open a project to view the graph",
@@ -1168,7 +1217,9 @@
       "thesis": "Thesis",
       "methodology": "Methodology",
       "other": "Other"
-    }
+    },
+    "buildFailed": "Failed to build graph",
+    "nodeLinks": "{{n}} links"
   },
   "time": {
     "justNow": "just now",

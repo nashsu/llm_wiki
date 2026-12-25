@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react"
 import { FolderOpen, Plus, Clock, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { getRecentProjects, removeFromRecentProjects } from "@/lib/project-store"
+import { getRecentProjects, removeFromRecentProjects, saveLanguage } from "@/lib/project-store"
 import type { WikiProject } from "@/types/wiki"
 import { useTranslation } from "react-i18next"
+import { UI_LANGUAGES, normalizeUiLanguage } from "@/i18n/language"
 
 interface WelcomeScreenProps {
   onCreateProject: () => void
@@ -16,8 +17,9 @@ export function WelcomeScreen({
   onOpenProject,
   onSelectProject,
 }: WelcomeScreenProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [recentProjects, setRecentProjects] = useState<WikiProject[]>([])
+  const activeLanguage = normalizeUiLanguage(i18n.language)
 
   useEffect(() => {
     getRecentProjects().then(setRecentProjects).catch(() => {})
@@ -30,8 +32,39 @@ export function WelcomeScreen({
     setRecentProjects(updated)
   }
 
+  function handleLanguageSelect(lang: string) {
+    void i18n.changeLanguage(lang)
+    void saveLanguage(lang).catch((err) => {
+      console.warn("[welcome] failed to persist UI language:", err)
+    })
+  }
+
   return (
-    <div className="flex h-full items-center justify-center bg-background">
+    <div className="relative flex h-full items-center justify-center bg-background">
+      <div
+        role="group"
+        aria-label={t("settings.sections.interface.uiLanguage")}
+        className="absolute right-4 top-4 flex items-center gap-1 rounded-lg border border-border bg-background/80 p-1"
+      >
+        {UI_LANGUAGES.map((lang) => {
+          const active = activeLanguage === lang.value
+          return (
+            <button
+              key={lang.value}
+              type="button"
+              aria-pressed={active}
+              onClick={() => handleLanguageSelect(lang.value)}
+              className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
+                active
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+              }`}
+            >
+              {lang.label}
+            </button>
+          )
+        })}
+      </div>
       <div className="flex flex-col items-center gap-8 px-4">
         <div className="text-center">
           <h1 className="text-3xl font-bold">{t("app.title")}</h1>

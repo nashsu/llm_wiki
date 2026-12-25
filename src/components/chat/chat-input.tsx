@@ -615,7 +615,7 @@ export function ChatInput({
             onSelect={handleSelect}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder={placeholder ?? "Type a message... (Enter to send, Shift+Enter for newline)"}
+            placeholder={placeholder ?? t("chat.inputPlaceholder", "Type a message... (Enter to send, Shift+Enter for newline)")}
             disabled={isStreaming}
             rows={1}
             className="min-w-[12rem] flex-1 resize-none border-0 bg-transparent px-1 py-2 text-sm leading-6 placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"

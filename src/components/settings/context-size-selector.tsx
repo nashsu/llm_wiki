@@ -1,3 +1,5 @@
+import { useTranslation } from "react-i18next"
+
 const CONTEXT_PRESETS = [
   { value: 4096, label: "4K" },
   { value: 8192, label: "8K" },
@@ -11,12 +13,6 @@ const CONTEXT_PRESETS = [
   { value: 1000000, label: "1M" },
 ]
 
-function formatSize(chars: number): string {
-  if (chars >= 1000000) return `${(chars / 1000000).toFixed(1)}M characters`
-  if (chars >= 1000) return `${Math.round(chars / 1000)}K characters`
-  return `${chars} characters`
-}
-
 export function ContextSizeSelector({
   value,
   onChange,
@@ -24,19 +20,38 @@ export function ContextSizeSelector({
   value: number
   onChange: (v: number) => void
 }) {
+  const { t } = useTranslation()
   const closestIndex = CONTEXT_PRESETS.reduce((best, preset, i) => {
     return Math.abs(preset.value - value) < Math.abs(CONTEXT_PRESETS[best].value - value)
       ? i
       : best
   }, 0)
   const pct = (closestIndex / (CONTEXT_PRESETS.length - 1)) * 100
+  const sizeLabel =
+    value >= 1000000
+      ? t("settings.sections.llm.contextSizeM", {
+          value: (value / 1000000).toFixed(1),
+          defaultValue: "{{value}}M characters",
+        })
+      : value >= 1000
+        ? t("settings.sections.llm.contextSizeK", {
+            value: Math.round(value / 1000),
+            defaultValue: "{{value}}K characters",
+          })
+        : t("settings.sections.llm.contextSizeRaw", {
+            value,
+            defaultValue: "{{value}} characters",
+          })
 
   return (
     <div>
       <div className="flex items-center justify-between mb-2">
-        <span className="text-sm font-medium">{formatSize(value)}</span>
+        <span className="text-sm font-medium">{sizeLabel}</span>
         <span className="text-xs text-muted-foreground">
-          ~{Math.floor((value * 0.6) / 1000)}K chars for wiki content
+          {t("settings.sections.llm.contextWikiShare", {
+            value: Math.floor((value * 0.6) / 1000),
+            defaultValue: "~{{value}}K chars for wiki content",
+          })}
         </span>
       </div>
       <input

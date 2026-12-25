@@ -475,9 +475,9 @@ function PresetRow({
               <span className="shrink-0 text-[10px] text-emerald-600">{t("settings.sections.llm.savedBadge")}</span>
             )}
           </div>
-          {preset.hint && (
+          {(preset.hintKey || preset.hint) && (
             <div className="mt-0.5 truncate text-xs text-muted-foreground">
-              {preset.hint}
+              {preset.hintKey ? t(preset.hintKey, preset.hint ?? "") : preset.hint}
             </div>
           )}
         </button>
