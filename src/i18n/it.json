@@ -733,6 +733,7 @@
         "instanceUrl": "URL dell'istanza",
         "ollamaHint": "Usa l'API ufficiale Ollama Web Search (`https://ollama.com/api/web_search`). È necessaria una chiave API Ollama.",
         "bochaHint": "Usa l'API ufficiale Bocha Web Search. Crea e gestisci le chiavi API su open.bocha.cn.",
+        "contextdevHint": "Richiede una chiave Context.dev. L’agente e la ricerca approfondita inviano le query a Context.dev e possono eseguire più ricerche. Ogni 10 risultati web viene usato 1 credito, più 1 con le evidenziazioni, qui disattivate. Salvare la chiave non avvia una ricerca di prova.",
         "firecrawlHint": "Lascia vuota la chiave API per la ricerca anonima, oppure aggiungi una chiave Firecrawl per una quota autenticata. L'URL di base supporta endpoint self-hosted compatibili.",
         "searxngJsonHint": "L'istanza deve consentire risposte di ricerca in JSON (`format=json`).",
         "searchCategories": "Categorie di ricerca",

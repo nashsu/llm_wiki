@@ -44,7 +44,7 @@ export const SEARXNG_CATEGORY_OPTIONS: { value: SearXngCategory; label: string; 
 
 export function resolveSearchConfig(config: SearchApiConfig): SearchApiConfig {
   const providerConfigs: SearchProviderConfigs = config.providerConfigs ?? {
-    ...(config.provider !== "none" && config.provider !== "ollama" && config.provider !== "firecrawl" && config.apiKey
+    ...(config.provider !== "none" && config.provider !== "ollama" && config.provider !== "firecrawl" && config.provider !== "contextdev" && config.apiKey
       ? {
           [config.provider]: {
             apiKey: config.apiKey,
@@ -96,7 +96,8 @@ export function resolveSearchConfig(config: SearchApiConfig): SearchApiConfig {
   return {
     ...config,
     provider: activeProvider,
-    apiKey: activeOverride?.apiKey ?? config.apiKey ?? "",
+    // Keep Context.dev credentials out of the legacy key shared across provider switches.
+    apiKey: activeProvider === "contextdev" ? "" : activeOverride?.apiKey ?? config.apiKey ?? "",
     serpApiEngine: activeOverride?.serpApiEngine ?? config.serpApiEngine ?? "google",
     searXngUrl: activeOverride?.searXngUrl ?? config.searXngUrl ?? "",
     searXngCategories: activeOverride?.searXngCategories ?? config.searXngCategories ?? ["general"],
@@ -113,6 +114,7 @@ export function hasConfiguredSearchProvider(config: SearchApiConfig): boolean {
   if (resolved.provider === "searxng") return Boolean(resolved.searXngUrl?.trim())
   if (resolved.provider === "ollama") return Boolean(resolved.apiKey?.trim())
   if (resolved.provider === "firecrawl") return true
+  if (resolved.provider === "contextdev") return Boolean(resolved.providerConfigs?.contextdev?.apiKey?.trim())
   return Boolean(resolved.apiKey?.trim())
 }
 
@@ -135,6 +137,9 @@ export async function webSearch(
   const resolved = resolveSearchConfig(config)
   if (resolved.provider === "none") {
     throw new Error("Web search not configured. Select a search provider in Settings.")
+  }
+  if (resolved.provider === "contextdev" && !hasConfiguredSearchProvider(resolved)) {
+    throw new Error("Context.dev web search requires an API key in Settings.")
   }
   if (
     (
