@@ -1298,7 +1298,14 @@ pub async fn run_web_search(
         return Err("Web search provider is not configured.".to_string());
     }
     let max_results = web_search_result_limit(&provider, top_k);
-    let client = crate::proxy::configure_http_client(reqwest::Client::builder())
+    let mut builder = crate::proxy::configure_http_client(reqwest::Client::builder());
+    if provider == "contextdev" {
+        // A search consumes credits. Never replay it or forward the bearer token.
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
+    let client = builder
         .timeout(std::time::Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
         .build()
         .map_err(|err| format!("Failed to build web search client: {err}"))?;
@@ -1309,6 +1316,7 @@ pub async fn run_web_search(
         "ollama" => ollama_search(&client, query, &config, max_results).await?,
         "brave" => brave_search(&client, query, &config, max_results).await?,
         "bocha" => bocha_search(&client, query, &config, max_results).await?,
+        "contextdev" => contextdev_search(&client, query, &config, max_results).await?,
         "serpapi" => serpapi_search(&client, query, &config, max_results).await?,
         other => {
             return Err(format!(
@@ -1320,9 +1328,11 @@ pub async fn run_web_search(
 }
 
 fn web_search_result_limit(provider: &str, requested: usize) -> usize {
-    // Bocha documents a 1-50 range. Existing providers retain the historical
-    // 20-result ceiling so adding Bocha cannot increase their request cost.
-    let provider_max = if provider == "bocha" { 50 } else { 20 };
+    let provider_max = match provider {
+        "bocha" => 50,
+        "contextdev" => 10,
+        _ => 20,
+    };
     requested.clamp(1, provider_max)
 }
 
@@ -1926,6 +1936,87 @@ async fn brave_search(
             .collect()
     })
     .await
+}
+
+fn contextdev_request(
+    client: &reqwest::Client,
+    query: &str,
+    config: &WebSearchConfig,
+    max_results: usize,
+) -> Result<reqwest::RequestBuilder, String> {
+    // The legacy top-level key may belong to a previously selected provider.
+    let key = config
+        .provider_configs
+        .as_ref()
+        .and_then(|providers| providers.get("contextdev"))
+        .and_then(|settings| settings.api_key.as_deref())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or("Context.dev web.search requires an API key in Settings.")?;
+    Ok(client
+        .post("https://api.context.dev/v1/search")
+        .bearer_auth(key)
+        .json(&json!({
+            "query": query,
+            "index": { "id": "web" },
+            "limit": max_results,
+        })))
+}
+
+async fn contextdev_search(
+    client: &reqwest::Client,
+    query: &str,
+    config: &WebSearchConfig,
+    max_results: usize,
+) -> Result<Vec<WebSearchItem>, String> {
+    let response = contextdev_request(client, query, config, max_results)?
+        .send()
+        .await
+        .map_err(|_| "Network error reaching Context.dev Search")?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "Context.dev search failed (HTTP {})",
+            status.as_u16()
+        ));
+    }
+    // Provider errors can contain credentials. Never include a response body in diagnostics.
+    let value = response
+        .json::<Value>()
+        .await
+        .map_err(|_| "Context.dev returned invalid JSON")?;
+    parse_contextdev_results(value, config.api_key.trim())
+}
+
+fn parse_contextdev_results(value: Value, key: &str) -> Result<Vec<WebSearchItem>, String> {
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .filter(|_| value.get("error").is_none_or(Value::is_null))
+        .ok_or("Invalid Context.dev search response")?;
+    Ok(results
+        .iter()
+        .filter_map(|item| {
+            let url = reqwest::Url::parse(item.get("url")?.as_str()?).ok()?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return None;
+            }
+            let mut result = normalize_web_result(item.clone());
+            if let Some(date) = item.get("published_at").and_then(Value::as_str) {
+                result.snippet = format!("{date} {}", result.snippet).trim().to_string();
+            }
+            if result.url.contains(key)
+                || result.title.contains(key)
+                || result.snippet.contains(key)
+            {
+                return None;
+            }
+            Some(result)
+        })
+        .collect())
 }
 
 async fn bocha_search(
@@ -3707,6 +3798,86 @@ mod tests {
             provider_payload_error("Brave Search", &value),
             Some("Brave Search search failed: invalid subscription token".to_string())
         );
+    }
+
+    #[test]
+    fn contextdev_request_requires_its_own_key_and_uses_one_web_page() {
+        let client = reqwest::Client::new();
+        let mut config = WebSearchConfig {
+            provider: "contextdev".into(),
+            api_key: "another-provider".into(),
+            ..Default::default()
+        };
+        assert!(contextdev_request(&client, "alpha", &config, 5).is_err());
+        config.provider_configs = Some(BTreeMap::from([(
+            "contextdev".into(),
+            WebSearchProviderOverride {
+                api_key: Some("   ".into()),
+                ..Default::default()
+            },
+        )]));
+        assert!(contextdev_request(&client, "alpha", &config, 5).is_err());
+        let config: WebSearchConfig = serde_json::from_value(json!({
+            "provider": "contextdev",
+            "apiKey": "another-provider",
+            "providerConfigs": {
+                "contextdev": { "apiKey": " fixture-key ", "baseUrl": "https://ignored.invalid" }
+            }
+        }))
+        .unwrap();
+        let limit = web_search_result_limit("contextdev", 100);
+        let request = contextdev_request(&client, "alpha", &config.resolved(), limit)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), "https://api.context.dev/v1/search");
+        assert_eq!(request.headers()["authorization"], "Bearer fixture-key");
+        let body = request.body().unwrap().as_bytes().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap(),
+            json!({"query": "alpha", "index": {"id": "web"}, "limit": 10})
+        );
+        assert_eq!(web_search_result_limit("contextdev", 5), 5);
+        assert_eq!(web_search_result_limit("contextdev", 0), 1);
+    }
+
+    #[test]
+    fn contextdev_preserves_dates_and_only_returns_safe_web_references() {
+        let results = parse_contextdev_results(
+            json!({"results": [
+                {"url": "file:///tmp/ignored"},
+                {"url": "https://user:pass@example.com/"},
+                {"url": "https://example.com/", "description": "fixture-key"},
+                {"url": "https://example.com/a", "title": "A", "description": "Alpha",
+                 "published_at": "2017-06-12T00:00:00.000Z"},
+                {"url": "https://example.com/b", "description": "Beta", "published_at": null}
+            ]}),
+            "fixture-key",
+        )
+        .unwrap();
+        let refs = web_items_to_references(results, 2);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].title, "A");
+        assert_eq!(refs[0].path, "https://example.com/a");
+        assert_eq!(
+            refs[0].snippet.as_deref(),
+            Some("2017-06-12T00:00:00.000Z Alpha")
+        );
+        assert_eq!(refs[1].snippet.as_deref(), Some("Beta"));
+    }
+
+    #[test]
+    fn contextdev_distinguishes_empty_results_from_invalid_or_error_payloads() {
+        assert!(
+            parse_contextdev_results(json!({"results": []}), "fixture-key")
+                .unwrap()
+                .is_empty()
+        );
+        for value in [json!({"error": "fixture-key", "results": []}), json!({})] {
+            let error = parse_contextdev_results(value, "fixture-key").unwrap_err();
+            assert!(!error.contains("fixture-key"));
+        }
     }
 
     #[test]

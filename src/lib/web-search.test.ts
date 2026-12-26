@@ -99,6 +99,38 @@ describe("webSearch", () => {
     expect(hasConfiguredSearchProvider({ provider: "firecrawl", apiKey: "" })).toBe(true)
   })
 
+  it("never migrates a different provider's key into Context.dev", async () => {
+    for (const providerConfigs of [undefined, {}, { contextdev: { apiKey: "  " } }]) {
+      const config = { provider: "contextdev" as const, apiKey: "legacy", providerConfigs }
+      expect(hasConfiguredSearchProvider(config)).toBe(false)
+      expect(hasConfiguredDeepResearchSources(config)).toBe(false)
+      await expect(webSearch("example", config)).rejects.toThrow("Context.dev")
+    }
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it("keeps the Context.dev key isolated when activating, switching and disabling", async () => {
+    const config = resolveSearchConfig({
+      provider: "contextdev",
+      apiKey: "previous",
+      providerConfigs: { contextdev: { apiKey: "fixture" } },
+    })
+    expect(hasConfiguredDeepResearchSources(config)).toBe(true)
+    expect(config.apiKey).toBe("")
+    expect(hasConfiguredSearchProvider({ ...config, provider: "brave" })).toBe(false)
+    expect(hasConfiguredSearchProvider({ ...config, provider: "none" })).toBe(false)
+    expect(invokeMock).not.toHaveBeenCalled()
+
+    invokeMock.mockResolvedValueOnce([])
+    await webSearch("release notes", config, 5)
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith("web_search", {
+      query: "release notes",
+      config,
+      maxResults: 5,
+    })
+  })
+
   it("does not leak a stale top-level Ollama URL into non-Ollama providers", () => {
     const resolved = resolveSearchConfig({
       provider: "firecrawl",

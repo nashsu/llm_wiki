@@ -15,6 +15,7 @@ import { normalizeAnyTxtConfig } from "@/lib/anytxt-search"
 import {
   SEARXNG_CATEGORY_OPTIONS,
   SERPAPI_ENGINE_OPTIONS,
+  hasConfiguredSearchProvider,
   resolveSearchConfig,
   DEFAULT_FIRECRAWL_URL,
   webSearch,
@@ -67,6 +68,13 @@ const SEARCH_PROVIDERS = [
     label: "Bocha Search",
     hint: "Chinese and global web search via Bocha AI",
     keyPlaceholder: "Enter your Bocha API key (open.bocha.cn)",
+    configKind: "key",
+  },
+  {
+    id: "contextdev",
+    label: "Context.dev",
+    hint: "Web search with publication dates when available",
+    keyPlaceholder: "Enter your Context.dev API key",
     configKind: "key",
   },
 ] as const
@@ -297,7 +305,9 @@ export function WebSearchSection() {
             ? true
             : provider.id === "searxng"
               ? !!override?.searXngUrl
-              : !!override?.apiKey
+              : provider.id === "contextdev"
+                ? hasConfiguredSearchProvider({ ...resolvedConfig, provider: provider.id })
+                : !!override?.apiKey
           const isExpanded = !!expanded[provider.id]
           return (
             <div
@@ -347,6 +357,7 @@ export function WebSearchSection() {
                 <button
                   type="button"
                   onClick={() => toggleActive(provider.id)}
+                  disabled={provider.id === "contextdev" && !isActive && !hasConfig}
                   className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
                     isActive
                       ? "border-primary bg-primary"
@@ -436,18 +447,24 @@ export function WebSearchSection() {
                   )}
 
                   <div className="space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => testProvider(provider.id)}
-                      disabled={!hasConfig || testStatus[provider.id]?.state === "testing"}
-                      className="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {!hasConfig
-                        ? t("settings.sections.webSearch.configureBeforeTesting")
-                        : testStatus[provider.id]?.state === "testing"
-                        ? t("settings.sections.webSearch.testRunning")
-                        : t("settings.sections.webSearch.testProvider")}
-                    </button>
+                    {provider.id === "contextdev" ? (
+                      <p className="text-xs text-muted-foreground">
+                        {t("settings.sections.webSearch.contextdevHint")}
+                      </p>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => testProvider(provider.id)}
+                        disabled={!hasConfig || testStatus[provider.id]?.state === "testing"}
+                        className="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {!hasConfig
+                          ? t("settings.sections.webSearch.configureBeforeTesting")
+                          : testStatus[provider.id]?.state === "testing"
+                          ? t("settings.sections.webSearch.testRunning")
+                          : t("settings.sections.webSearch.testProvider")}
+                      </button>
+                    )}
                     {testStatus[provider.id] && (
                       <p
                         className={`text-xs ${
