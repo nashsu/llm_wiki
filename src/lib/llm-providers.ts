@@ -1066,6 +1066,8 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
       }
     }
 
+    case "bedrock":
+      throw new Error("Amazon Bedrock uses the desktop Converse transport.")
     case "claude-code":
     case "codex-cli":
       // Local CLI providers use subprocess transports (stdin/stdout JSON

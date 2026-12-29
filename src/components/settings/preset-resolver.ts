@@ -1,7 +1,17 @@
-import type { LlmConfig } from "@/stores/wiki-store"
+import type { LlmConfig, WikiState } from "@/stores/wiki-store"
 import type { ProviderOverride } from "@/stores/wiki-store"
 import { AZURE_OPENAI_API_VERSION } from "@/lib/azure-openai"
 import type { LlmPreset } from "./llm-presets"
+
+// The global Save button in other sections has a legacy model draft. It
+// cannot represent the Bedrock route and must not overwrite an inline save
+// or copy a project-specific selection into the global preset.
+export function canSaveLlmDraft(
+  draft: Pick<LlmConfig, "provider">,
+  state: Pick<WikiState, "llmConfig" | "globalLlmConfig">,
+): boolean {
+  return [draft, state.llmConfig, state.globalLlmConfig].every(cfg => cfg.provider !== "bedrock")
+}
 
 /**
  * Build the deliberately unusable sentinel config persisted when every
@@ -54,6 +64,23 @@ export function resolveConfig(
   // the previous provider's disabled state. Missing means legacy/default on.
   const streamingEnabled = ov.streamingEnabled
   const streamingConfig = streamingEnabled === undefined ? {} : { streamingEnabled }
+
+  if (preset.provider === "bedrock") {
+    // Project and task presets store routing preferences only. AWS credentials
+    // are read by the desktop command when the user starts an inference.
+    return {
+      provider: "bedrock",
+      apiKey: "",
+      model,
+      bedrockRegion: ov.bedrockRegion ?? "",
+      bedrockAuth: ov.bedrockAuth ?? "api-key",
+      customEndpoint: "",
+      ollamaUrl: "",
+      maxContextSize,
+      requestTimeoutMinutes,
+      ...streamingConfig,
+    }
+  }
 
   if (preset.provider === "custom") {
     return {

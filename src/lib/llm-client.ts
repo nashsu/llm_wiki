@@ -220,6 +220,11 @@ export async function streamChat(
 ): Promise<void> {
   const { onToken, onDone, onError } = callbacks
 
+  if (config.provider === "bedrock") {
+    const { streamViaBedrock } = await import("./bedrock-transport")
+    return streamViaBedrock(config, messages, callbacks, signal, requestOverrides)
+  }
+
   // Claude Code CLI uses a subprocess transport (stdin/stdout), not
   // HTTP. Dispatch before getProviderConfig — that function throws for
   // this provider because it has no URL/headers.

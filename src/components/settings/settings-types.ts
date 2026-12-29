@@ -1,4 +1,5 @@
 import type { CustomApiMode } from "./llm-presets"
+import type { LlmConfig } from "@/stores/wiki-store"
 import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
 
 /**
@@ -9,7 +10,7 @@ import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend,
  */
 export interface SettingsDraft {
   // LLM provider
-  provider: "openai" | "anthropic" | "google" | "azure" | "ollama" | "custom" | "minimax" | "claude-code" | "codex-cli"
+  provider: LlmConfig["provider"]
   apiKey: string
   model: string
   ollamaUrl: string
@@ -43,7 +44,7 @@ export interface SettingsDraft {
   // Multimodal (image captioning at ingest time)
   multimodalEnabled: boolean
   multimodalUseMainLlm: boolean
-  multimodalProvider: "openai" | "anthropic" | "google" | "azure" | "ollama" | "custom" | "minimax" | "claude-code" | "codex-cli"
+  multimodalProvider: LlmConfig["provider"]
   multimodalApiKey: string
   multimodalModel: string
   multimodalOllamaUrl: string
