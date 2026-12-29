@@ -22,6 +22,7 @@ import { disable as disableAutostart, enable as enableAutostart } from "@tauri-a
 import i18n from "@/i18n"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
+import { canSaveLlmDraft } from "./preset-resolver"
 import { useChatStore } from "@/stores/chat-store"
 import { useUpdateStore, hasAvailableUpdate } from "@/stores/update-store"
 import { useZoomStore } from "@/stores/zoom-store"
@@ -380,6 +381,7 @@ export function SettingsView() {
       loadZoomLevel,
     } = await import("@/lib/project-store")
 
+    const saveLlmDraft = canSaveLlmDraft(draft, useWikiStore.getState())
     const newLlm = {
       provider: draft.provider,
       apiKey: draft.apiKey,
@@ -466,7 +468,7 @@ export function SettingsView() {
     // settings draft resync effect runs after store updates; if any config stays
     // stale until later in the save sequence, that resync can briefly restore
     // the old value and make the UI look like saving reverted the user's edit.
-    setLlmConfig(newLlm)
+    if (saveLlmDraft) setLlmConfig(newLlm)
     setEmbeddingConfig(newEmbed)
     setMultimodalConfig(newMultimodal)
     setOutputLanguage(draft.outputLanguage as typeof outputLanguage)
@@ -481,7 +483,7 @@ export function SettingsView() {
     setGeneralConfig(newGeneralConfig)
 
     try {
-      await saveLlmConfig(newLlm)
+      if (saveLlmDraft) await saveLlmConfig(newLlm)
       await saveEmbeddingConfig(newEmbed)
       await saveMultimodalConfig(newMultimodal)
       await saveOutputLanguage(draft.outputLanguage as typeof outputLanguage, project?.id)
@@ -607,7 +609,7 @@ export function SettingsView() {
           loadGeneralConfig(),
           loadZoomLevel(),
         ] as const)
-        setLlmConfig(resultValue(persistedLlm, null) ?? llmConfig)
+        if (saveLlmDraft) setLlmConfig(resultValue(persistedLlm, null) ?? llmConfig)
         setEmbeddingConfig(resultValue(persistedEmbedding, null) ?? embeddingConfig)
         setMultimodalConfig(resultValue(persistedMultimodal, null) ?? multimodalConfig)
         setOutputLanguage((resultValue(persistedOutputLanguage, null) ?? outputLanguage) as typeof outputLanguage)

@@ -28,6 +28,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.7.0",
+    date: "2026-12-29",
+    highlights: {
+      en: ["Added Amazon Bedrock desktop chat with a source region, inference profile selection and AWS credentials managed outside the app."],
+      zh: ["桌面聊天新增 Amazon Bedrock 支持，可选择源区域和推理配置文件，并在应用外管理 AWS 凭证。"],
+      it: ["Aggiunto Amazon Bedrock per la chat desktop con scelta della regione di origine e del profilo di inferenza. Le credenziali AWS si gestiscono fuori dall’app."],
+      ru: ["В чате настольного приложения появилась поддержка Amazon Bedrock с выбором исходного региона и профиля вывода. Учётные данные AWS хранятся вне приложения."],
+    },
+  },
+  {
     version: "0.6.13",
     date: "2026-10-21",
     highlights: {

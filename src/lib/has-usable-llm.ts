@@ -14,6 +14,7 @@ export type LlmProvider = LlmConfig["provider"]
  *     API key is needed (or accepted) at this layer.
  *   - `codex-cli` spawns the Codex CLI subprocess, which authenticates
  *     via the user's existing Codex/ChatGPT login.
+ *   - `bedrock` resolves AWS credentials inside the desktop process.
  *
  * Hosted providers (openai, anthropic, google, azure, minimax) require a
  * key from the user.
@@ -23,6 +24,7 @@ export const PROVIDERS_WITHOUT_KEY: ReadonlySet<LlmProvider> = new Set<LlmProvid
   "custom",
   "claude-code",
   "codex-cli",
+  "bedrock",
 ])
 
 /**
@@ -40,8 +42,13 @@ export const PROVIDERS_WITHOUT_KEY: ReadonlySet<LlmProvider> = new Set<LlmProvid
  * land in exactly one bucket and don't slip through.
  */
 export function hasUsableLlm(
-  cfg: Pick<LlmConfig, "provider" | "apiKey">,
+  cfg: Pick<LlmConfig, "provider" | "apiKey"> & Partial<Pick<LlmConfig, "bedrockRegion" | "bedrockAuth" | "model">>,
 ): boolean {
+  if (cfg.provider === "bedrock") {
+    return typeof cfg.model === "string" && !["", ".", ".."].includes(cfg.model) && !/\s/.test(cfg.model)
+      && /^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/.test(cfg.bedrockRegion ?? "")
+      && (cfg.bedrockAuth === "api-key" || cfg.bedrockAuth === "iam")
+  }
   if (PROVIDERS_WITHOUT_KEY.has(cfg.provider)) return true
   return (cfg.apiKey ?? "").trim().length > 0
 }

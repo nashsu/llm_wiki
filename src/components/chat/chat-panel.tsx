@@ -769,6 +769,7 @@ export function ChatPanel() {
         const isCurrentRun = () => runIdRef.current === runId && !controller.signal.aborted
 
         const useBackendAgent =
+          llmConfig.provider !== "bedrock" &&
           llmConfig.provider !== "claude-code" &&
           llmConfig.provider !== "codex-cli"
 

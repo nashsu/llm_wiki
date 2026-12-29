@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@tauri-apps/api/core"
@@ -402,8 +402,16 @@ function PresetRow({
   )
   const [extraBodyError, setExtraBodyError] = useState(false)
   const isLocalCliProvider = preset.provider === "claude-code" || preset.provider === "codex-cli"
+  const isBedrock = preset.provider === "bedrock"
   const [testState, setTestState] = useState<ProviderTestState>({ kind: "idle" })
+  const testGeneration = useRef(0)
+  useEffect(() => {
+    if (!isBedrock) return
+    testGeneration.current++
+    setTestState({ kind: "idle" })
+  }, [isBedrock, ov.bedrockRegion, ov.bedrockAuth, model, streamingEnabled])
   const hasConfig = !!apiKey || !!ov.baseUrl || !!ov.model || !!ov.azureApiVersion || !!ov.azureModelFamily
+    || !!ov.bedrockRegion
     || Object.keys(ov.customHeaders ?? {}).length > 0
     || Object.keys(ov.extraRequestBody ?? {}).length > 0
     || ov.streamingEnabled === false
@@ -411,6 +419,7 @@ function PresetRow({
   // (inherited by the spawned subprocess), so no API key field is shown.
   // Ollama ditto for its local-only model.
   const needsApiKey =
+    !isBedrock &&
     preset.provider !== "ollama" &&
     preset.provider !== "claude-code" &&
     preset.provider !== "codex-cli"
@@ -421,6 +430,7 @@ function PresetRow({
   )
 
   async function runProviderTest(kind: "connection" | "function") {
+    const generation = ++testGeneration.current
     setTestState({
       kind: "running",
       label: kind === "connection"
@@ -430,7 +440,7 @@ function PresetRow({
     const result = kind === "connection"
       ? await testLlmConnection(resolvedConfig)
       : await testLlmFunction(resolvedConfig)
-    setTestState({ kind: "done", result })
+    if (generation === testGeneration.current) setTestState({ kind: "done", result })
   }
 
   return (
@@ -699,6 +709,35 @@ function PresetRow({
             </div>
           )}
 
+          {isBedrock && (
+            <div className="space-y-3">
+              <label className="block space-y-2">
+                <span className="text-sm font-medium">{t("settings.sections.llm.bedrockAuth")}</span>
+                <select
+                  value={ov.bedrockAuth ?? "api-key"}
+                  onChange={e => onChange({ bedrockAuth: e.target.value === "iam" ? "iam" : "api-key" })}
+                  className="block w-full rounded-md border bg-background px-3 py-2 text-sm"
+                >
+                  <option value="api-key">{t("settings.sections.llm.bedrockKey")}</option>
+                  <option value="iam">{t("settings.sections.llm.bedrockIam")}</option>
+                </select>
+              </label>
+              <p className="text-xs text-muted-foreground">
+                {t(ov.bedrockAuth === "iam" ? "settings.sections.llm.bedrockIamHint" : "settings.sections.llm.bedrockKeyHint")}
+              </p>
+              <label className="block space-y-2">
+                <span className="text-sm font-medium">{t("settings.sections.llm.bedrockRegion")}</span>
+                <Input
+                  value={ov.bedrockRegion ?? ""}
+                  placeholder="us-east-1"
+                  spellCheck={false}
+                  onChange={e => onChange({ bedrockRegion: e.target.value.trim() })}
+                />
+              </label>
+              <p className="text-xs text-muted-foreground">{t("settings.sections.llm.bedrockRouting")}</p>
+            </div>
+          )}
+
           {needsApiKey && (
             <div className="space-y-2">
               <Label>{t("settings.apiKey")}</Label>
@@ -717,14 +756,14 @@ function PresetRow({
 
           <div className="space-y-2">
             <Label>
-              {preset.provider === "azure"
+              {isBedrock ? t("settings.sections.llm.bedrockModel") : preset.provider === "azure"
                 ? t("settings.sections.llm.deploymentName", "Deployment name")
                 : t("settings.model")}
             </Label>
             <ModelPicker
               value={model}
               suggestions={preset.suggestedModels ?? []}
-              placeholder={preset.defaultModel ?? "e.g. gpt-4o"}
+              placeholder={isBedrock ? "us.amazon.nova-lite-v1:0" : preset.defaultModel ?? "e.g. gpt-4o"}
               onChange={(v) => onChange({ model: v })}
             />
           </div>
@@ -776,8 +815,7 @@ function PresetRow({
             </div>
           </div>
 
-          {!isLocalCliProvider && (
-            <>
+          {!isLocalCliProvider && !isBedrock && (
             <div className="space-y-2">
               <Label>{t("settings.sections.llm.customHeaders")}</Label>
               <textarea
@@ -793,6 +831,8 @@ function PresetRow({
                 {t("settings.sections.llm.customHeadersHint")}
               </p>
             </div>
+          )}
+          {!isLocalCliProvider && (
             <div className="space-y-2">
               <Label>{t("settings.sections.llm.requestTimeout", "Request timeout (minutes)")}</Label>
               <Input
@@ -808,22 +848,25 @@ function PresetRow({
                 {t("settings.sections.llm.requestTimeoutHint", "Increase this for slow local CPU models. The default is 30 minutes.")}
               </p>
             </div>
-            </>
           )}
 
-          <ReasoningControls
-            value={reasoning}
-            config={resolvedConfig}
-            onChange={(reasoning) => onChange({ reasoning })}
-          />
+          {!isBedrock && (
+            <>
+              <ReasoningControls
+                value={reasoning}
+                config={resolvedConfig}
+                onChange={(reasoning) => onChange({ reasoning })}
+              />
 
-          <ReasoningControls
-            value={ingestReasoning}
-            config={resolvedConfig}
-            onChange={(ingestReasoning) => onChange({ ingestReasoning })}
-            title={t("settings.sections.llm.reasoning.ingestTitle")}
-            hint={t("settings.sections.llm.reasoning.ingestHint")}
-          />
+              <ReasoningControls
+                value={ingestReasoning}
+                config={resolvedConfig}
+                onChange={(ingestReasoning) => onChange({ ingestReasoning })}
+                title={t("settings.sections.llm.reasoning.ingestTitle")}
+                hint={t("settings.sections.llm.reasoning.ingestHint")}
+              />
+            </>
+          )}
 
           <div className="space-y-2 rounded-md border p-3">
             <div>

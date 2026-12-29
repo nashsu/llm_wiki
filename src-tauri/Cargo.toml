@@ -1,6 +1,6 @@
 [package]
 name = "llm-wiki"
-version = "0.6.13"
+version = "0.7.0"
 description = "LLM Wiki - A personal knowledge base for LLM concepts"
 authors = []
 edition = "2021"
@@ -23,6 +23,9 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# Converse stays in the desktop process so AWS identities never cross IPC.
+aws-config = { version = "1.8.13", default-features = false, features = ["default-https-client", "rt-tokio", "sso"] }
+aws-sdk-bedrockruntime = { version = "1.124.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-autostart = "2.5.1"

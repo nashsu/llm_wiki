@@ -109,7 +109,12 @@ export async function testLlmFunction(cfg: LlmConfig): Promise<ProviderTestResul
       onError: (err) => { errorMessage = err.message },
     },
     undefined,
-    { max_tokens: LLM_PROVIDER_TEST_MAX_TOKENS, reasoning: { mode: "auto" } },
+    {
+      max_tokens: LLM_PROVIDER_TEST_MAX_TOKENS,
+      reasoning: { mode: "auto" },
+      // The fixed marker check needs repeatable sampling on Nova Lite.
+      ...(cfg.provider === "bedrock" && cfg.model.endsWith("amazon.nova-lite-v1:0") && { temperature: 0 }),
+    },
   )
 
   if (errorMessage) return { ok: false, message: errorMessage }

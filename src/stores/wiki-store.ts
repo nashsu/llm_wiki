@@ -17,6 +17,7 @@ import type { OutputLanguage } from "@/lib/output-language-options"
  */
 export type CustomApiMode = "chat_completions" | "anthropic_messages"
 export type AzureModelFamily = "auto" | "gpt5"
+export type BedrockAuth = "iam" | "api-key"
 export type ReasoningMode = "auto" | "off" | "low" | "medium" | "high" | "max" | "custom"
 
 export interface ReasoningConfig {
@@ -25,7 +26,9 @@ export interface ReasoningConfig {
 }
 
 interface LlmConfig {
-  provider: "openai" | "anthropic" | "google" | "azure" | "ollama" | "custom" | "minimax" | "claude-code" | "codex-cli"
+  provider: "openai" | "anthropic" | "google" | "azure" | "ollama" | "custom" | "minimax" | "claude-code" | "codex-cli" | "bedrock"
+  bedrockRegion?: string
+  bedrockAuth?: BedrockAuth
   apiKey: string
   model: string
   ollamaUrl: string
@@ -336,6 +339,8 @@ interface MultimodalConfig {
  * briefly switch to a different provider.
  */
 export interface ProviderOverride {
+  bedrockRegion?: string
+  bedrockAuth?: BedrockAuth
   apiKey?: string
   model?: string
   baseUrl?: string           // customEndpoint for custom presets, ollamaUrl for ollama

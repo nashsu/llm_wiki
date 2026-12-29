@@ -369,7 +369,7 @@ The original is platform-agnostic (abstract pattern). We handle concrete cross-p
 - **Settings persistence** — LLM provider, API key, model, context size, language saved via Tauri Store
 - **Obsidian config** — auto-generated `.obsidian/` directory with recommended settings
 - **Markdown rendering** — GFM tables with borders, proper code blocks, wikilink processing in chat and preview
-- **Multi-provider LLM support** — OpenAI, Anthropic, Google, Ollama, Custom — each with provider-specific streaming and headers
+- **Multi-provider LLM support** — OpenAI, Anthropic, Google, Ollama, [Amazon Bedrock](#amazon-bedrock-desktop-chat) and custom endpoints
 - **Configurable LLM timeout** — adjust request timeouts for slow local models and long-running operations
 - **Configurable Firecrawl** — optional API key and custom Base URL for hosted or self-hosted services
 - **Collapsible file sidebar** — collapse Knowledge/Files navigation while preserving its state
@@ -428,7 +428,7 @@ npm run tauri build    # Production build
 ## Quick Start
 
 1. Launch the app → Create a new project (choose a template)
-2. Go to **Settings** → Configure your LLM provider (API key + model)
+2. Go to **Settings → LLM Models** and choose a provider, credentials and model.
 3. Optional: configure **Web Search** providers and source folder auto-watch in Settings
 4. Go to **Sources** → Import documents (PDF, DOCX, MD, etc.)
 5. Watch the **Activity Panel** — LLM automatically builds wiki pages
@@ -436,6 +436,27 @@ npm run tauri build    # Production build
 7. Browse the **Knowledge Graph** to see connections
 8. Check **Review** for items needing your attention
 9. Run **Lint** periodically to maintain wiki health
+
+### Amazon Bedrock desktop chat
+
+The desktop app calls [Converse or ConverseStream](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
+from Rust. Before starting the app, choose one credential source.
+
+- **Bedrock API key** reads `AWS_BEARER_TOKEN_BEDROCK` from the app's environment.
+- **AWS credentials (IAM)** uses `AWS_PROFILE` when set. For IAM Identity Center, sign in first with `aws sso login --profile work` and set `AWS_PROFILE=work` in the environment that launches the app. Without a named profile, the AWS SDK uses its credential chain. Temporary keys also require `AWS_SESSION_TOKEN`.
+
+Quit and restart after changing environment variables. Desktop shortcuts
+may inherit a different environment from your terminal.
+
+1. Open **Settings → LLM Models → Amazon Bedrock**. Select your authentication method and enter the source region and exact model or inference profile ID. The preset stores these preferences without AWS secrets.
+2. For example, `us-east-1` and `us.amazon.nova-lite-v1:0` use a US cross-region profile. Check [destination regions](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html) against your data requirements. The selected identity needs `bedrock:InvokeModelWithResponseStream` for streaming or `bedrock:InvokeModel` when **Stream responses** is off.
+3. **Test connection** and **Test function** send billable synthetic requests. Choose Bedrock for chat after testing. To keep ingestion on another provider, select separate chat and ingest presets.
+
+Chat can send retrieved wiki content, history and supported user images.
+The desktop transport requires a direct HTTPS connection and rejects
+custom headers, extra request bodies and unsupported sampling options.
+It does not expose AWS credentials through the local API or MCP server.
+Embedding settings and existing OpenAI-compatible endpoints are unchanged.
 
 ## Local HTTP API + MCP Server + AI Agent Skill
 

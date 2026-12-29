@@ -44,6 +44,17 @@ describe("hasUsableLlm", () => {
     ).toBe(true)
   })
 
+  it("requires a Bedrock model, source region and desktop authentication choice", () => {
+    const cfg = { provider: "bedrock", model: "us.amazon.nova-lite-v1:0", apiKey: "",
+      bedrockRegion: "us-east-1", bedrockAuth: "iam" } as const
+    expect(hasUsableLlm(cfg)).toBe(true)
+    expect(hasUsableLlm({ ...cfg, bedrockAuth: "api-key" })).toBe(true)
+    expect(hasUsableLlm({ ...cfg, model: "" })).toBe(false)
+    expect(hasUsableLlm({ ...cfg, model: ".." })).toBe(false)
+    expect(hasUsableLlm({ ...cfg, bedrockRegion: "us-east-1.invalid" })).toBe(false)
+    expect(hasUsableLlm({ ...cfg, bedrockAuth: undefined })).toBe(false)
+  })
+
   it("returns false for openai with no API key", () => {
     expect(
       hasUsableLlm({ provider: "openai", apiKey: "" }),
@@ -104,6 +115,7 @@ describe("hasUsableLlm", () => {
   // is the whole reason this helper exists.
   it("classifies every LlmProvider into exactly one bucket", () => {
     const allProviders: LlmProvider[] = [
+      "bedrock",
       "openai",
       "anthropic",
       "google",

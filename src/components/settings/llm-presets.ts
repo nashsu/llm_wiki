@@ -20,6 +20,7 @@ export type Provider =
   | "minimax"
   | "claude-code"
   | "codex-cli"
+  | "bedrock"
 
 export interface LlmPreset {
   /** Stable id used as the dropdown value. */
@@ -79,6 +80,14 @@ export const LLM_PRESETS: LlmPreset[] = [
       "claude-3-5-sonnet-20241022",
       "claude-3-5-haiku-20241022",
     ],
+    suggestedContextSize: 200000,
+  },
+  {
+    id: "bedrock",
+    label: "Amazon Bedrock",
+    hint: "Desktop Converse · AWS IAM / AWS_BEARER_TOKEN_BEDROCK",
+    provider: "bedrock",
+    suggestedModels: ["amazon.nova-lite-v1:0", "us.amazon.nova-lite-v1:0"],
     suggestedContextSize: 200000,
   },
   {
