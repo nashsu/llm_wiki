@@ -2,6 +2,7 @@ import { readFile, listDirectory } from "@/commands/fs"
 import type { FileNode } from "@/types/wiki"
 import { normalizePath } from "@/lib/path-utils"
 import { parseFrontmatter } from "@/lib/frontmatter"
+import { parseFrontmatterArray } from "@/lib/sources-merge"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -95,29 +96,10 @@ function extractFrontmatter(content: string): { title: string; type: string; sou
   const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m)
   const typeMatch = fm.match(/^type:\s*["']?(.+?)["']?\s*$/m)
 
-  // Parse sources array from YAML frontmatter
-  const sources: string[] = []
+  // Parse sources through the shared quote-aware frontmatter reader so
+  // filenames containing `]` or `,` stay intact.
+  const sources = parseFrontmatterArray(content, "sources")
   const related: string[] = []
-  const sourcesBlockMatch = fm.match(/^sources:\s*\n((?:\s+-\s+.+\n?)*)/m)
-  if (sourcesBlockMatch) {
-    const lines = sourcesBlockMatch[1].split("\n")
-    for (const line of lines) {
-      const itemMatch = line.match(/^\s+-\s+["']?(.+?)["']?\s*$/)
-      if (itemMatch) {
-        sources.push(itemMatch[1])
-      }
-    }
-  } else {
-    // Single-line: sources: ["a.pdf", "b.pdf"] or sources: [a.pdf]
-    const inlineMatch = fm.match(/^sources:\s*\[([^\]]*)\]/m)
-    if (inlineMatch) {
-      const items = inlineMatch[1].split(",")
-      for (const item of items) {
-        const trimmed = item.trim().replace(/^["']|["']$/g, "")
-        if (trimmed) sources.push(trimmed)
-      }
-    }
-  }
 
   const parsedRelated = parseFrontmatter(content).frontmatter?.related
   if (Array.isArray(parsedRelated)) {
